@@ -13,7 +13,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Linux على أقدم صورة متاحة: التنفيذي لا يعمل على نظام فيه glibc أقدم من
+        # جهاز البناء، فالبناء على latest يستبعد التوزيعات المستقرة
+        os: [ubuntu-22.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       # الإجراءات مثبّتة بالـ commit SHA لا بالوسم (الوسم قابل للتحريك)
@@ -64,4 +66,10 @@ jobs:
           done
           (cd release && sha256sum -- * > SHA256SUMS.txt)
       - name: Publish release
-        run: gh release create "$TAG" release/* --verify-tag --title "$TAG" --generate-notes
+        # إنشاء الوسم من صفحة Releases ينشئ الإصدار معه: نرفق الملفات به ولا نفشل
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" release/* --verify-tag --title "$TAG" --generate-notes
+          fi
