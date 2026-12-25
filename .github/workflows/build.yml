@@ -13,7 +13,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Linux على أقدم صورة متاحة: التنفيذي لا يعمل على نظام فيه glibc أقدم من
+        # جهاز البناء، فالبناء على latest يستبعد التوزيعات المستقرة
+        os: [ubuntu-22.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       # الإجراءات مثبّتة بالـ commit SHA لا بالوسم (الوسم قابل للتحريك)
@@ -24,8 +26,26 @@ jobs:
       - name: Install dependencies
         # إصدارات مقفلة: بناءان من نفس الوسم ينتجان نفس الحزمة
         run: pip install --require-hashes -r requirements-build.txt
+      - name: Install Qt X11 libraries
+        if: runner.os == 'Linux'
+        # PyInstaller يضمّن ما يجده على جهاز البناء فقط؛ بدونها ينهار التنفيذي
+        # عند الفتح («Could not load the Qt platform plugin xcb») لمن لا يملكها
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 libxcb-xinerama0 \
+            libxcb-xkb1 libxkbcommon-x11-0 libfontconfig1 libdbus-1-3 libegl1 libgl1
       - name: Build with PyInstaller
         run: pyinstaller build.spec --clean --noconfirm
+      - name: Linux executable must open a window
+        if: runner.os == 'Linux'
+        # 124 = بقي مفتوحاً حتى المهلة؛ أي رمز آخر يعني أنه لم يعمل
+        run: |
+          # رمز التطبيق من ملف: xvfb-run قد يخرج بـ 5 إن تعثّر حذف مجلده المؤقت
+          xvfb-run -a sh -c \
+            'timeout 15 dist/FileSizeDuplicateFinder; echo $? > "$RUNNER_TEMP/rc"' || true
+          test "$(cat "$RUNNER_TEMP/rc")" = 124
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
@@ -64,4 +84,10 @@ jobs:
           done
           (cd release && sha256sum -- * > SHA256SUMS.txt)
       - name: Publish release
-        run: gh release create "$TAG" release/* --verify-tag --title "$TAG" --generate-notes
+        # إنشاء الوسم من صفحة Releases ينشئ الإصدار معه: نرفق الملفات به ولا نفشل
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" release/* --verify-tag --title "$TAG" --generate-notes
+          fi
