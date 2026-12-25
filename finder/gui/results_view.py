@@ -2,40 +2,78 @@
 
 مُفصول عن النافذة الرئيسية كـ mixin: يقرأ ويكتب عناصر النافذة نفسها
 (`self.results_tree`، `self.preview_fields`، …) لكنه يجمع في مكان واحد كل
-ما يخص "ماذا يرى المستخدم من النتائج وماذا حدّد منها". منطق القرار النقي
-(الحالة الثلاثية، الاحتفاظ بنسخة) يبقى في `selection.py` المختبَر بلا Qt.
+ما يخص "ماذا يرى المستخدم من النتائج وماذا حدّد منها". البيانات والفلترة
+والترتيب والتحديد في `results_model.py`، ومنطق القرار النقي (الحالة الثلاثية،
+الاحتفاظ بنسخة) في `selection.py` المختبَر بلا Qt.
 """
 
 from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Iterator
 from datetime import datetime
 
-from PyQt5.QtCore import Qt, QTimer, QUrl
-from PyQt5.QtGui import QColor, QDesktopServices, QFont, QIcon, QPixmap
+from PyQt5.QtCore import QLibraryInfo, QSize, Qt, QTimer, QUrl, QVersionNumber
+from PyQt5.QtGui import QDesktopServices, QImageIOHandler, QImageReader, QPixmap
 from PyQt5.QtWidgets import (
     QAction, QApplication, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QMenu, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QToolButton,
-    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QVBoxLayout, QWidget,
 )
 
 from ..core.fileinfo import FileInfo
 from ..core.formats import format_bytes
+from ..core.grouping import reclaimable
+from ..core.hashing import MODE_SIZE
 from ..ops.operations import TRASH_AVAILABLE
 from . import icons, textfmt, theme
-from .selection import (
-    STATE_CHECKED, STATE_PARTIAL, group_tristate, partition_keep_one,
+from .results_model import (
+    COL_CHECK, COL_DIR, COL_EXT, COL_NAME, COL_SIZE,
+    ResultsModel, ResultsTree, Selection,
 )
 from .widgets import Card, EmptyState, FieldRow, StatChip, apply_variant
 
-# المجموعات تُفتح تلقائياً فقط إن كان عددها معقولاً
-AUTO_EXPAND_GROUP_LIMIT = 100
+# فوق هذا العدد تنتظر الفلترة توقّف الكتابة لحظة بدل أن تعمل مع كل حرف
+FILTER_DEBOUNCE_GROUPS = 2000
+FILTER_DEBOUNCE_MS = 200
 
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".svg"}
+THUMB_SIZE = QSize(200, 130)
+_MAX_IMAGE_PIXELS = 200_000_000
 
-SORT_ROLE = Qt.UserRole + 1
+# صيغ المعاينة: القارئ يُختار بالامتداد لا بتخمين المحتوى، فلا يصل ملف
+# مجهول إلى مفكّك صيغة لم يُقصد
+_IMAGE_FORMATS = {
+    ".png": b"png", ".jpg": b"jpeg", ".jpeg": b"jpeg", ".gif": b"gif",
+    ".bmp": b"bmp", ".ico": b"ico", ".svg": b"svg",
+}
+# حزم Qt الأقدم تضم libwebp المصابة بالثغرة CVE-2023-4863
+if QLibraryInfo.version() >= QVersionNumber(5, 15, 16):
+    _IMAGE_FORMATS[".webp"] = b"webp"
+
+
+def load_thumbnail(path: str, ext: str, ratio: float = 1.0) -> QPixmap:
+    """صورة مصغّرة، أو QPixmap فارغة إن لم تكن صورة قابلة للعرض.
+
+    التصغير يُطلب من القارئ نفسه: فك صورة كاميرا كاملة ثم تصغيرها يجمّد
+    الواجهة قرابة ثانية ويستهلك مئات الميجابايت.
+    """
+    fmt = _IMAGE_FORMATS.get(ext)
+    if fmt is None:
+        return QPixmap()
+    reader = QImageReader(path, fmt)
+    reader.setAutoDetectImageFormat(False)
+    reader.setAutoTransform(True)
+    size = reader.size()
+    if not size.isValid() or size.width() * size.height() > _MAX_IMAGE_PIXELS:
+        return QPixmap()
+    box = THUMB_SIZE * ratio
+    if reader.transformation() & QImageIOHandler.TransformationRotate90:
+        box.transpose()              # المقاس يُطبَّق قبل تدوير EXIF
+    if size.width() > box.width() or size.height() > box.height():
+        reader.setScaledSize(size.scaled(box, Qt.KeepAspectRatio))
+    pixmap = QPixmap.fromImage(reader.read())
+    pixmap.setDevicePixelRatio(ratio)
+    return pixmap
 
 
 def _file_times(path: str) -> tuple[str | None, str | None]:
@@ -56,38 +94,6 @@ def _file_times(path: str) -> tuple[str | None, str | None]:
     elif hasattr(st, "st_birthtime"):
         created = datetime.fromtimestamp(st.st_birthtime).strftime(fmt)
     return created, modified
-
-
-class SortableItem(QTreeWidgetItem):
-    """صف يقبل الترتيب بالقيمة الحقيقية لا بالنص.
-
-    بدونه يرتّب Qt عمود الحجم أبجدياً فيأتي «9 KB» بعد «10 MB».
-    """
-
-    def __lt__(self, other: QTreeWidgetItem) -> bool:  # type: ignore[override]
-        column = self.treeWidget().sortColumn() if self.treeWidget() else 0
-        mine = self.data(column, SORT_ROLE)
-        theirs = other.data(column, SORT_ROLE)
-        if mine is not None and theirs is not None:
-            return mine < theirs
-        return self.text(column).lower() < other.text(column).lower()
-
-
-def iter_visible(tree: QTreeWidget) -> Iterator[tuple[QTreeWidgetItem, list[QTreeWidgetItem]]]:
-    """(صف المجموعة، صفوف ملفاتها الظاهرة) لكل مجموعة غير مخفية بالفلتر.
-
-    مصدر واحد لقاعدة "العمليات تنطبق على الظاهر فقط" بدل تكرار نفس الحلقة
-    المتداخلة في التحديد والفلترة والتحديد الذكي.
-    """
-    root = tree.invisibleRootItem()
-    for i in range(root.childCount()):
-        group = root.child(i)
-        if group.isHidden():
-            continue
-        yield group, [
-            group.child(j) for j in range(group.childCount())
-            if not group.child(j).isHidden()
-        ]
 
 
 class ResultsViewMixin:
@@ -126,7 +132,11 @@ class ResultsViewMixin:
         )
         self.filter_input.setAccessibleName("فلترة النتائج")
         self.filter_input.setClearButtonEnabled(True)
-        self.filter_input.textChanged.connect(self.apply_results_filter)
+        self.filter_input.textChanged.connect(self._on_filter_text)
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(FILTER_DEBOUNCE_MS)
+        self._filter_timer.timeout.connect(self.apply_results_filter)
         self._filter_icon = QAction(self)
         self.filter_input.addAction(self._filter_icon, QLineEdit.LeadingPosition)
         self._reg_icon(self._filter_icon, "filter", "muted", theme.ICON_SM)
@@ -144,12 +154,20 @@ class ResultsViewMixin:
             filter_row.addWidget(button)
         card.body.addLayout(filter_row)
 
+        # يظهر فقط إن بقي من المجلد ما لم يُفحص: «لا تكرار» غير «لم أستطع القراءة»
+        self.scan_notice = QLabel()
+        self.scan_notice.setObjectName("warningBox")
+        self.scan_notice.setTextFormat(Qt.PlainText)
+        self.scan_notice.setWordWrap(True)
+        self.scan_notice.setVisible(False)
+        card.body.addWidget(self.scan_notice)
+
         self.results_stack = QStackedWidget()
         # سياسة Ignored رأسياً: الشجرة تتقلّص بحرية إذا ضاق الطول (عند فتح
         # لوحة السجل على نافذة قصيرة مثلاً) بدل أن يتجاوز التخطيط البطاقة
-        # فتُرسم أزرار التحديد فوق الصفوف. الحدّ الأدنى يبقي سطراً مرئياً.
+        # فتُرسم أزرار التحديد فوق الصفوف. الحدّ الأدنى يبقي الترويسة وصفّين.
         self.results_stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
-        self.results_stack.setMinimumHeight(40)
+        self.results_stack.setMinimumHeight(104)
         self.results_tree = self._build_tree()
         self.placeholder = EmptyState("search", "", "", "استعراض مجلد")
         self.placeholder.action_clicked.connect(self.browse_folder)
@@ -161,32 +179,34 @@ class ResultsViewMixin:
         card.body.addLayout(self._build_select_row())
         return card
 
-    def _build_tree(self) -> QTreeWidget:
-        tree = QTreeWidget()
-        tree.setHeaderLabels(["", "الملف", "الحجم", "النوع", "المجلد"])
+    def _build_tree(self) -> ResultsTree:
+        self.results_model = ResultsModel(self)
+        self.results_model.selection_changed.connect(self._refresh_selection_summary)
+        tree = ResultsTree(self.results_model)
         tree.setAccessibleName("نتائج مجموعات الملفات المتقاربة")
         tree.setAlternatingRowColors(True)
         tree.setUniformRowHeights(True)
         tree.setRootIsDecorated(True)
         tree.setExpandsOnDoubleClick(False)
-        tree.setSortingEnabled(True)
         tree.setIndentation(16)
-        tree.itemChanged.connect(self.on_item_check_changed)
-        tree.itemSelectionChanged.connect(self.on_tree_selection_changed)
-        tree.itemDoubleClicked.connect(self.open_file_location)
+        tree.selectionModel().selectionChanged.connect(self.on_tree_selection_changed)
+        tree.doubleClicked.connect(self.open_file_location)
         tree.setContextMenuPolicy(Qt.CustomContextMenu)
         tree.customContextMenuRequested.connect(self.show_context_menu)
 
         header = tree.header()
-        header.setSectionResizeMode(0, QHeaderView.Fixed)
-        header.setSectionResizeMode(1, QHeaderView.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(4, QHeaderView.Interactive)
-        header.setSortIndicatorShown(True)
+        # بلا عمود ترتيب ابتدائي: ترتيب البحث (الأكثر توفيراً أولاً) هو الافتراضي
+        header.setSortIndicator(-1, Qt.AscendingOrder)
+        tree.setSortingEnabled(True)
         header.setStretchLastSection(False)
-        tree.setColumnWidth(0, 46)
-        tree.setColumnWidth(4, 230)
+        header.setSectionResizeMode(COL_CHECK, QHeaderView.Fixed)
+        header.setSectionResizeMode(COL_NAME, QHeaderView.Stretch)
+        header.setSectionResizeMode(COL_SIZE, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(COL_EXT, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(COL_DIR, QHeaderView.Interactive)
+        # مستويان من الإزاحة + صندوق بعرض 17 وهوامشه
+        tree.setColumnWidth(COL_CHECK, 2 * tree.indentation() + 28)
+        tree.setColumnWidth(COL_DIR, 230)
         return tree
 
     def _build_select_row(self) -> QHBoxLayout:
@@ -197,13 +217,17 @@ class ResultsViewMixin:
             self.act_select_all, self.act_deselect_all,
             self.act_keep_newest, self.act_keep_oldest,
         ):
-            button = QPushButton(action.text().replace("تحديد الكل عدا", "الكل عدا"))
+            # صياغة أقصر من القائمة: هذا الصف هو ما يحدد أدنى عرض للنافذة
+            button = QPushButton(
+                action.text().replace("تحديد الكل عدا", "الكل عدا")
+                .replace("تحديد كل الظاهر", "تحديد الظاهر")
+            )
             self._bind(button, action)
             self._reg_icon(button, self._icon_name_of(action), "text", theme.ICON_SM)
             row.addWidget(button)
             self.select_row_buttons.append(button)
         row.addStretch(1)
-        export_btn = apply_variant(QPushButton("تصدير التقرير"), "ghost")
+        export_btn = apply_variant(QPushButton("تصدير"), "ghost")
         self._bind(export_btn, self.act_export)
         self._reg_icon(export_btn, "download", "muted", theme.ICON_SM)
         row.addWidget(export_btn)
@@ -268,7 +292,9 @@ class ResultsViewMixin:
         open_btn = QPushButton("فتح الموقع")
         open_btn.clicked.connect(self._open_current_location)
         self._reg_icon(open_btn, "external", "text", theme.ICON_SM)
-        copy_btn = apply_variant(QPushButton("نسخ المسار"), "ghost")
+        copy_btn = apply_variant(QPushButton("نسخ"), "ghost")
+        copy_btn.setToolTip("نسخ المسار الكامل للملف")
+        copy_btn.setAccessibleName("نسخ المسار")
         copy_btn.clicked.connect(self._copy_current_path)
         self._reg_icon(copy_btn, "copy", "muted", theme.ICON_SM)
         buttons.addWidget(open_btn, 1)
@@ -280,145 +306,28 @@ class ResultsViewMixin:
         self.preview_card = card
         return card
 
-    def _display_dir(self, path: str) -> str:
-        """مجلد الملف نسبةً إلى جِذر الفحص — أقصر وأسهل مقارنةً."""
-        directory = os.path.dirname(path)
-        if self._scan_root:
-            try:
-                relative = os.path.relpath(directory, self._scan_root)
-            except ValueError:
-                return directory
-            return "." if relative == "." else relative
-        return directory
-
     def display_results(self, groups: list[list[FileInfo]]):
-        p = theme.palette(self.dark_mode)
-        self.results_tree.blockSignals(True)
-        self.results_tree.setUpdatesEnabled(False)
-        was_sorting = self.results_tree.isSortingEnabled()
-        self.results_tree.setSortingEnabled(False)
-        try:
-            self.results_tree.clear()
-            total_files = 0
-            total_size = 0
-            potential_savings = 0
-            expand = len(groups) <= AUTO_EXPAND_GROUP_LIMIT
+        self._filter_timer.stop()
+        self.results_model.set_filter(self.filter_input.text())
+        self.results_model.set_groups(groups, self._scan_root, self._scan_mode)
 
-            for group_idx, group_files in enumerate(groups):
-                group_item = SortableItem(self.results_tree)
-                group_item.setFlags(group_item.flags() | Qt.ItemIsUserCheckable)
-                group_item.setCheckState(0, Qt.Unchecked)
-                group_size = sum(f.size for f in group_files)
-                by_size = sorted(group_files, key=lambda x: x.size, reverse=True)
-                savings = sum(f.size for f in by_size[1:])
-                potential_savings += savings
-
-                group_item.setText(
-                    1,
-                    f"مجموعة {textfmt.num(group_idx + 1)} — "
-                    f"{textfmt.count_files(len(group_files))}",
-                )
-                group_item.setData(1, SORT_ROLE, group_idx)
-                group_item.setText(2, textfmt.ltr(format_bytes(group_size)))
-                group_item.setData(2, SORT_ROLE, group_size)
-                extensions = {f.ext for f in group_files}
-                group_item.setText(
-                    3,
-                    textfmt.ltr(extensions.pop()) or "بدون"
-                    if len(extensions) == 1 else "متعدد",
-                )
-                group_item.setText(
-                    4, f"يمكن تحرير {textfmt.ltr(format_bytes(savings))}"
-                )
-                group_item.setData(4, SORT_ROLE, savings)
-                group_item.setToolTip(
-                    1,
-                    f"{textfmt.count_files(len(group_files))} متطابقة — "
-                    f"يمكن تحرير {textfmt.ltr(format_bytes(savings))}",
-                )
-                group_item.setExpanded(expand)
-
-                for file_info in group_files:
-                    file_item = SortableItem(group_item)
-                    file_item.setFlags(file_item.flags() | Qt.ItemIsUserCheckable)
-                    file_item.setCheckState(0, Qt.Unchecked)
-                    # المسارات والأحجام تُعزل اتجاهياً كي لا تُقلبها الواجهة RTL
-                    file_item.setText(1, textfmt.ltr(file_info.name))
-                    file_item.setData(1, SORT_ROLE, file_info.name.lower())
-                    file_item.setText(2, textfmt.ltr(format_bytes(file_info.size)))
-                    file_item.setData(2, SORT_ROLE, file_info.size)
-                    file_item.setText(3, textfmt.ltr(file_info.ext) or "بدون")
-                    directory = self._display_dir(file_info.path)
-                    file_item.setText(4, textfmt.ltr(directory))
-                    file_item.setData(4, SORT_ROLE, directory.lower())
-                    file_item.setData(0, Qt.UserRole, file_info)
-                    file_item.setToolTip(1, file_info.path)
-                    file_item.setToolTip(4, os.path.dirname(file_info.path))
-                    is_image = file_info.ext in IMAGE_EXTS
-                    file_item.setIcon(
-                        1,
-                        icons.icon(
-                            "image" if is_image else "file", p.text_muted, theme.ICON_SM
-                        ),
-                    )
-                    total_files += 1
-                    total_size += file_info.size
-
-            self.stat_groups.set_value(f"{len(groups)}")
-            self.stat_files.set_value(f"{total_files}")
-            self.stat_size.set_value(textfmt.ltr(format_bytes(total_size)))
-            self.stat_savings.set_value(textfmt.ltr(format_bytes(potential_savings)))
-        finally:
-            self.results_tree.setSortingEnabled(was_sorting)
-            self.results_tree.setUpdatesEnabled(True)
-            self.results_tree.blockSignals(False)
-
-        self._style_group_rows()
-        if self.filter_input.text():
-            self.apply_results_filter(self.filter_input.text())
-        else:
-            self._show_results_or_placeholder()
-        self._update_selection_state()
+        approximate = self._scan_mode == MODE_SIZE
+        self.stat_groups.set_label("مجموعة متقاربة الحجم" if approximate
+                                   else "مجموعة مكررة")
+        self.stat_groups.set_value(str(len(groups)))
+        self.stat_files.set_value(str(sum(len(g) for g in groups)))
+        self.stat_size.set_value(
+            textfmt.ltr(format_bytes(sum(f.size for g in groups for f in g)))
+        )
+        self.stat_savings.set_value(
+            textfmt.ltr(format_bytes(sum(reclaimable(g) for g in groups)))
+        )
+        self._after_filter()
 
     def _reset_stats(self):
         for chip in self.stat_chips:
             chip.set_value("—")
         self.filter_status.setText("")
-
-    def _style_group_rows(self):
-        """تمييز صفوف المجموعات: خلفية موحّدة + خط عريض + مربّع لون صغير.
-
-        مربّع اللون يفصل المجموعات بصرياً دون تلوين الصف كله، فتبقى الشجرة
-        هادئة ويبقى النص مقروءاً في الوضعين.
-        """
-        if not hasattr(self, "results_tree"):
-            return
-        p = theme.palette(self.dark_mode)
-        accents = theme.group_accents(self.dark_mode)
-        row_bg = QColor(p.group_row)
-        text_color = QColor(p.text)
-        bold = QFont()
-        bold.setBold(True)
-        root = self.results_tree.invisibleRootItem()
-        for i in range(root.childCount()):
-            group_item = root.child(i)
-            group_item.setIcon(1, QIcon(icons.swatch(accents[i % len(accents)])))
-            for col in range(self.results_tree.columnCount()):
-                group_item.setBackground(col, row_bg)
-                group_item.setForeground(col, text_color)
-                group_item.setFont(col, bold)
-            group_item.setForeground(4, QColor(p.text_muted))
-            for j in range(group_item.childCount()):
-                child = group_item.child(j)
-                child.setForeground(4, QColor(p.text_muted))
-                info = child.data(0, Qt.UserRole)
-                is_image = info is not None and info.ext in IMAGE_EXTS
-                child.setIcon(
-                    1,
-                    icons.icon(
-                        "image" if is_image else "file", p.text_muted, theme.ICON_SM
-                    ),
-                )
 
     def _show_placeholder(self, kind: str):
         content = {
@@ -450,11 +359,7 @@ class ResultsViewMixin:
         if not self.similar_groups:
             self._show_placeholder("empty" if self._scan_root else "initial")
             return
-        root = self.results_tree.invisibleRootItem()
-        visible = any(
-            not root.child(i).isHidden() for i in range(root.childCount())
-        )
-        if visible:
+        if self.results_model.rowCount():
             self.results_stack.setCurrentWidget(self.results_tree)
         else:
             self._show_placeholder("filtered")
@@ -469,85 +374,33 @@ class ResultsViewMixin:
         self.filter_input.setFocus()
         self.filter_input.selectAll()
 
-    def apply_results_filter(self, text: str):
-        text = (text or "").strip().lower()
-        root = self.results_tree.invisibleRootItem()
-        total = root.childCount()
-        shown = 0
-        for i in range(total):
-            group_item = root.child(i)
-            any_visible = False
-            for j in range(group_item.childCount()):
-                child = group_item.child(j)
-                if not text:
-                    child.setHidden(False)
-                    any_visible = True
-                else:
-                    match = (text in child.text(1).lower()
-                             or text in child.text(3).lower())
-                    child.setHidden(not match)
-                    any_visible = any_visible or match
-            group_item.setHidden(bool(text) and not any_visible)
-            shown += int(not group_item.isHidden())
+    def _on_filter_text(self, _text: str):
+        if self.results_model.group_count > FILTER_DEBOUNCE_GROUPS:
+            self._filter_timer.start()
+        else:
+            self.apply_results_filter()
+
+    def apply_results_filter(self):
+        self._filter_timer.stop()
+        self.results_model.set_filter(self.filter_input.text())
+        self._after_filter()
+
+    def _flush_filter(self):
+        """تطبيق فلتر ما زال ينتظر مؤقته: لا يُحدَّد ولا يُنفَّذ على ظاهر قديم."""
+        if self._filter_timer.isActive():
+            self.apply_results_filter()
+
+    def _after_filter(self):
+        total = self.results_model.group_count
+        shown = self.results_model.rowCount()
+        filtering = bool(self.filter_input.text().strip())
         self.filter_status.setText(
-            f"{textfmt.num(shown)} من {textfmt.num(total)} مجموعة"
-            if text and total else ""
+            f"{textfmt.num(shown)} من {textfmt.count_groups(total)}"
+            if filtering and total else ""
         )
+        # إعادة ضبط النموذج تمسح تحديد الصف بلا إشارة، فتُحدَّث المعاينة هنا
+        self.on_tree_selection_changed()
         self._show_results_or_placeholder()
-        self._update_selection_state()
-
-    def on_item_check_changed(self, item: QTreeWidgetItem, column: int):
-        """مزامنة حالة المجموعة/الملفات. تحديد مجموعة يشمل ملفاتها
-        الظاهرة فقط — الصفوف المخفية بالفلتر لا تُمس أبداً."""
-        if column != 0 or self._updating_checks:
-            return
-        self._updating_checks = True
-        try:
-            if item.parent() is None:
-                group = item
-                state = item.checkState(0)
-                if state != Qt.PartiallyChecked:
-                    for j in range(item.childCount()):
-                        child = item.child(j)
-                        if not child.isHidden():
-                            child.setCheckState(0, state)
-            else:
-                group = item.parent()
-                self._sync_group_state(group)
-        finally:
-            self._updating_checks = False
-        # نقرة واحدة تغيّر مجموعة واحدة: يُعاد حساب ملخصها فقط لا الشجرة كلها
-        self._schedule_group_update(group)
-
-    def _sync_group_state(self, group_item: QTreeWidgetItem):
-        visible = checked = 0
-        for j in range(group_item.childCount()):
-            child = group_item.child(j)
-            if child.isHidden():
-                continue
-            visible += 1
-            if child.checkState(0) == Qt.Checked:
-                checked += 1
-        # قرار الحالة الثلاثية في وحدة نقية مُختبَرة (selection.group_tristate)
-        state = group_tristate(visible, checked)
-        qt_state = {
-            STATE_CHECKED: Qt.Checked,
-            STATE_PARTIAL: Qt.PartiallyChecked,
-        }.get(state, Qt.Unchecked)
-        group_item.setCheckState(0, qt_state)
-
-    def _set_all_checks(self, state):
-        self._updating_checks = True
-        self.results_tree.setUpdatesEnabled(False)
-        try:
-            for group, visible in iter_visible(self.results_tree):
-                for child in visible:
-                    child.setCheckState(0, state)
-                self._sync_group_state(group)
-        finally:
-            self.results_tree.setUpdatesEnabled(True)
-            self._updating_checks = False
-        self._update_selection_state()
 
     def select_all(self):
         # Ctrl+A داخل حقل نصي يجب أن يظل «تحديد النص» لا «تحديد كل الملفات»
@@ -555,119 +408,27 @@ class ResultsViewMixin:
         if isinstance(focused, QLineEdit):
             focused.selectAll()
             return
-        self._set_all_checks(Qt.Checked)
+        self._flush_filter()
+        self.results_model.set_all_checked(True)
 
     def deselect_all(self):
-        self._set_all_checks(Qt.Unchecked)
+        self._flush_filter()
+        self.results_model.set_all_checked(False)
 
     def smart_select(self, keep: str = "newest"):
         """تحديد كل ملفات كل مجموعة ظاهرة ما عدا واحد يُحتفظ به
         (الأحدث أو الأقدم تعديلاً) — فتبقى نسخة دائماً."""
-        self._updating_checks = True
-        self.results_tree.setUpdatesEnabled(False)
-        try:
-            for group, visible in iter_visible(self.results_tree):
-                # القرار في وحدة نقية مُختبَرة: أي الملفات تُحدَّد وأيّها يبقى.
-                # FileInfo يُقارن بالهوية، فيُحتفظ بعنصر واحد بعينه حتى لو
-                # تساوت سجلات الملفات قيمةً.
-                infos = [(c, c.data(0, Qt.UserRole)) for c in visible]
-                to_select, _kept = partition_keep_one(
-                    [info for _c, info in infos if info is not None], keep=keep
-                )
-                select_ids = {id(info) for info in to_select}
-                for child, info in infos:
-                    child.setCheckState(
-                        0, Qt.Checked if id(info) in select_ids else Qt.Unchecked
-                    )
-                self._sync_group_state(group)
-        finally:
-            self.results_tree.setUpdatesEnabled(True)
-            self._updating_checks = False
+        self._flush_filter()
+        self.results_model.check_all_but_one(keep)
         label = "الأحدث" if keep == "newest" else "الأقدم"
-        self._update_selection_state()
         self.log_message(f"تحديد ذكي: كل الملفات عدا {label} في كل مجموعة")
         self.status_bar.showMessage(f"تم تحديد كل الملفات عدا {label} في كل مجموعة", 5000)
 
-    @staticmethod
-    def _group_selection(
-        group: QTreeWidgetItem, visible: list[QTreeWidgetItem]
-    ) -> tuple[list[FileInfo], bool]:
-        """(ملفات المجموعة المحددة الظاهرة، هل حُدِّد كل ملفاتها)."""
-        files = []
-        for child in visible:
-            if child.checkState(0) == Qt.Checked:
-                info = child.data(0, Qt.UserRole)
-                if info is not None:
-                    files.append(info)
-        return files, bool(files) and len(files) == group.childCount()
-
-    def get_selected(self) -> tuple[list[list[FileInfo]], int]:
-        """(المجموعات المحددة، عدد المجموعات المحدد كل ملفاتها).
-
-        تُحتسب فقط العناصر الظاهرة (غير المخفية بالفلتر) — ما لا يراه
-        المستخدم لا يدخل في أي عملية. تُقرأ من الشجرة مباشرة لا من الملخص
-        المخزّن، لأن نتيجتها تُمرَّر لعمليات نقل وحذف.
-        """
-        selected_groups: list[list[FileInfo]] = []
-        fully_selected = 0
-        for group, visible in iter_visible(self.results_tree):
-            files, fully = self._group_selection(group, visible)
-            if files:
-                selected_groups.append(files)
-                fully_selected += int(fully)
-        return selected_groups, fully_selected
-
-    # ── ملخص التحديد ─────────────────────────────────────────────────────
-    def _init_selection_tracking(self):
-        """ملخص تحديد لكل مجموعة يُحدَّث تدريجياً.
-
-        كان كل نقر على صندوق يعيد المرور على الشجرة كلها؛ مع آلاف المجموعات
-        يصبح التأخير ملحوظاً. الآن تُعاد حسبة المجموعة التي تغيّرت فقط، وتُدمج
-        النقرات المتتالية في تحديث واحد عبر مؤقت بزمن صفر.
-        """
-        # id(صف المجموعة) → (ملفاتها المحددة، محددة بالكامل؟)
-        self._selection_by_group: dict[int, tuple[list[FileInfo], bool]] = {}
-        self._dirty_groups: dict[int, QTreeWidgetItem] = {}
-        self._selection_timer = QTimer(self)
-        self._selection_timer.setSingleShot(True)
-        self._selection_timer.setInterval(0)
-        self._selection_timer.timeout.connect(self._flush_group_updates)
-
-    def _schedule_group_update(self, group: QTreeWidgetItem):
-        self._dirty_groups[id(group)] = group
-        self._selection_timer.start()
-
-    def _flush_group_updates(self):
-        for key, group in self._dirty_groups.items():
-            if group.isHidden():
-                self._selection_by_group.pop(key, None)
-                continue
-            visible = [
-                group.child(j) for j in range(group.childCount())
-                if not group.child(j).isHidden()
-            ]
-            files, fully = self._group_selection(group, visible)
-            if files:
-                self._selection_by_group[key] = (files, fully)
-            else:
-                self._selection_by_group.pop(key, None)
-        self._dirty_groups.clear()
-        self._refresh_selection_summary()
-
-    def _update_selection_state(self):
-        """إعادة بناء ملخص التحديد كاملاً ثم تحديث شريط الإجراءات.
-
-        تُستدعى بعد التغييرات الشاملة (عرض نتائج، فلترة، تحديد الكل، انشغال)؛
-        نقرات الصناديق المفردة تمر بالمسار التدريجي `_schedule_group_update`.
-        """
-        self._selection_timer.stop()
-        self._dirty_groups.clear()
-        self._selection_by_group = {}
-        for group, visible in iter_visible(self.results_tree):
-            files, fully = self._group_selection(group, visible)
-            if files:
-                self._selection_by_group[id(group)] = (files, fully)
-        self._refresh_selection_summary()
+    def get_selected(self) -> Selection:
+        """التحديد الفعّال: المحدد الظاهر فقط — ما لا يراه المستخدم لا يدخل
+        في أي عملية."""
+        self._flush_filter()
+        return self.results_model.selection()
 
     def _refresh_selection_summary(self):
         """تحديث شريط الإجراءات ليصف التحديد الحالي بدقة.
@@ -675,17 +436,15 @@ class ResultsViewMixin:
         الأزرار المدمّرة تبقى معطّلة حتى يوجد تحديد فعلي — أفضل من السماح
         بالضغط ثم إظهار «الرجاء التحديد».
         """
-        summaries = self._selection_by_group.values()
-        count = sum(len(files) for files, _fully in summaries)
-        size = sum(f.size for files, _fully in summaries for f in files)
-        groups = len(self._selection_by_group)
-        fully = sum(1 for _files, is_full in summaries if is_full)
-
+        if not hasattr(self, "move_btn"):
+            return                       # إشارة من النموذج قبل اكتمال بناء النافذة
+        model = self.results_model
+        count = model.selected_files
         if count:
             self.selection_summary.setText(
                 f"محدد: {textfmt.count_files(count)} في "
-                f"{textfmt.count_groups(groups)} · "
-                f"{textfmt.ltr(format_bytes(size))}"
+                f"{textfmt.count_groups(model.selected_groups)} · "
+                f"{textfmt.ltr(format_bytes(model.selected_bytes))}"
             )
         else:
             self.selection_summary.setText("لم تحدد أي ملف بعد")
@@ -698,14 +457,13 @@ class ResultsViewMixin:
                 theme.ICON_MD,
             )
         )
+        fully = model.fully_selected_groups
         if fully:
             self.keep_one_warning.setText(
-                f"⚠ كل ملفات {fully} مجموعة محددة — لن تبقى نسخة"
+                f"⚠ لن تبقى نسخة من {textfmt.count_groups(fully)}"
             )
-            self.keep_one_warning.setStyleSheet(f"color: {p.danger};")
-            self.keep_one_warning.setVisible(True)
-        else:
-            self.keep_one_warning.setVisible(False)
+            self.keep_one_warning.setStyleSheet(f"color: {p.danger_soft_text};")
+        self.keep_one_warning.setVisible(bool(fully))
 
         enabled = bool(count) and not self._busy
         self.move_btn.setEnabled(enabled)
@@ -722,9 +480,9 @@ class ResultsViewMixin:
             action.setEnabled(has_results and not self._busy)
         self.filter_input.setEnabled(has_results and not self._busy)
 
-    def on_tree_selection_changed(self):
-        items = self.results_tree.selectedItems()
-        info = items[0].data(0, Qt.UserRole) if items else None
+    def on_tree_selection_changed(self, *_):
+        rows = self.results_tree.selectionModel().selectedRows()
+        info = self.results_model.file(rows[0]) if rows else None
         if not info:
             self._clear_preview()
             return
@@ -739,7 +497,7 @@ class ResultsViewMixin:
         fields["created"].setVisible(bool(created))
         directory = os.path.dirname(info.path)
         fields["dir"].set_value(
-            textfmt.ltr(self._display_dir(info.path)), directory
+            textfmt.ltr(self.results_model.display_dir(info.path)), directory
         )
         self.preview_stack.setCurrentIndex(1)
         self._refresh_preview_visuals()
@@ -756,15 +514,10 @@ class ResultsViewMixin:
         if not info:
             return
         p = theme.palette(self.dark_mode)
-        path, ext = info.path, info.ext
-        if ext in IMAGE_EXTS and os.path.exists(path):
-            pix = QPixmap(path)
-            if not pix.isNull():
-                self.preview_thumb.setPixmap(
-                    pix.scaled(200, 130, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                )
-                return
-        self.preview_thumb.setPixmap(icons.pixmap("file", p.border_strong, 46))
+        pixmap = load_thumbnail(info.path, info.ext, self.devicePixelRatioF())
+        if pixmap.isNull():
+            pixmap = icons.pixmap("file", p.border_strong, 46)
+        self.preview_thumb.setPixmap(pixmap)
 
     def _open_current_location(self):
         if self._current_preview:
@@ -781,60 +534,52 @@ class ResultsViewMixin:
         QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
         self.log_message(f"فتح المجلد: {folder}")
 
-    def open_file_location(self, item: QTreeWidgetItem, column: int):
-        info = item.data(0, Qt.UserRole)
+    def open_file_location(self, index):
+        if index.column() == COL_CHECK:
+            return                       # نقرتان على الصندوق تحديد لا فتح مجلد
+        info = self.results_model.file(index)
         if info:
             self._open_folder_of(info.path)
         else:
-            item.setExpanded(not item.isExpanded())
+            self._toggle_expanded(index)
+
+    def _toggle_expanded(self, index):
+        index = index.siblingAtColumn(0)
+        self.results_tree.setExpanded(index, not self.results_tree.isExpanded(index))
 
     def show_context_menu(self, position):
-        item = self.results_tree.itemAt(position)
-        if item is None:
+        index = self.results_tree.indexAt(position)
+        if not index.isValid():
             return
         p = theme.palette(self.dark_mode)
         menu = QMenu(self)
-        info = item.data(0, Qt.UserRole)
+
+        def add(icon_name: str, text: str, slot):
+            action = menu.addAction(icons.icon(icon_name, p.text, theme.ICON_SM), text)
+            action.triggered.connect(slot)
+
+        model = self.results_model
+        info = model.file(index)
+        checked = model.data(
+            index.siblingAtColumn(COL_CHECK), Qt.CheckStateRole
+        ) == Qt.Checked
+        toggle_icon = "square" if checked else "check-square"
         if info:
-            open_action = menu.addAction(
-                icons.icon("external", p.text, theme.ICON_SM), "فتح موقع الملف"
-            )
-            open_action.triggered.connect(lambda: self._open_folder_of(info.path))
-            copy_action = menu.addAction(
-                icons.icon("copy", p.text, theme.ICON_SM), "نسخ المسار"
-            )
-            copy_action.triggered.connect(
-                lambda: QApplication.clipboard().setText(info.path)
-            )
+            add("external", "فتح موقع الملف", lambda: self._open_folder_of(info.path))
+            add("copy", "نسخ المسار",
+                lambda: QApplication.clipboard().setText(info.path))
             menu.addSeparator()
-            checked = item.checkState(0) == Qt.Checked
-            toggle = menu.addAction(
-                icons.icon("square" if checked else "check-square", p.text, theme.ICON_SM),
+            add(toggle_icon,
                 "إلغاء تحديد هذا الملف" if checked else "تحديد هذا الملف",
-            )
-            toggle.triggered.connect(
-                lambda: item.setCheckState(0, Qt.Unchecked if checked else Qt.Checked)
-            )
+                lambda: model.toggle(index))
         else:
-            group_checked = item.checkState(0) == Qt.Checked
-            toggle = menu.addAction(
-                icons.icon(
-                    "square" if group_checked else "check-square", p.text, theme.ICON_SM
-                ),
-                "إلغاء تحديد المجموعة" if group_checked else "تحديد المجموعة كلها",
-            )
-            toggle.triggered.connect(
-                lambda: item.setCheckState(
-                    0, Qt.Unchecked if group_checked else Qt.Checked
-                )
-            )
-            expand = menu.addAction(
-                icons.icon(
-                    "collapse" if item.isExpanded() else "expand", p.text, theme.ICON_SM
-                ),
-                "طيّ المجموعة" if item.isExpanded() else "توسيع المجموعة",
-            )
-            expand.triggered.connect(lambda: item.setExpanded(not item.isExpanded()))
+            add(toggle_icon,
+                "إلغاء تحديد المجموعة" if checked else "تحديد المجموعة كلها",
+                lambda: model.toggle(index))
+            expanded = self.results_tree.isExpanded(index.siblingAtColumn(0))
+            add("collapse" if expanded else "expand",
+                "طيّ المجموعة" if expanded else "توسيع المجموعة",
+                lambda: self._toggle_expanded(index))
         menu.exec_(self.results_tree.viewport().mapToGlobal(position))
 
     def _remove_paths_from_results(self, removed: set[str]):

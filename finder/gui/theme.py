@@ -42,16 +42,19 @@ class Palette:
     surface_sunken: str  # مناطق غائرة (مسار التقدّم، خلفية باهتة)
     border: str
     border_strong: str
+    control_border: str  # حدّ صناديق الاختيار (تباين ≥ 3 لأنه وحده يدل عليها)
     text: str
     text_muted: str
     text_inverse: str
     primary: str
-    primary_hover: str
-    primary_pressed: str
+    primary_fill: str          # خلفية زر/صندوق يعلوه نص أبيض (تباين ≥ 4.5)
+    primary_fill_hover: str
+    primary_fill_pressed: str
     primary_soft: str
     primary_soft_text: str
     danger: str
-    danger_hover: str
+    danger_fill: str
+    danger_fill_hover: str
     danger_soft: str
     danger_soft_text: str
     success_soft: str
@@ -65,6 +68,7 @@ class Palette:
     group_row: str      # خلفية صف المجموعة في الشجرة
     code_bg: str
     code_text: str
+    code_muted: str
 
 
 LIGHT = Palette(
@@ -75,16 +79,19 @@ LIGHT = Palette(
     surface_sunken="#E8EDF4",
     border="#E2E8F0",
     border_strong="#CBD5E1",
+    control_border="#7A889D",
     text="#182230",
-    text_muted="#64748B",
+    text_muted="#5B6880",
     text_inverse="#FFFFFF",
     primary="#2563EB",
-    primary_hover="#1D4ED8",
-    primary_pressed="#1E40AF",
+    primary_fill="#2563EB",
+    primary_fill_hover="#1D4ED8",
+    primary_fill_pressed="#1E40AF",
     primary_soft="#EAF1FE",
     primary_soft_text="#1D4ED8",
     danger="#DC2626",
-    danger_hover="#B91C1C",
+    danger_fill="#DC2626",
+    danger_fill_hover="#B91C1C",
     danger_soft="#FEF0F0",
     danger_soft_text="#B42318",
     success_soft="#ECFDF3",
@@ -98,6 +105,7 @@ LIGHT = Palette(
     group_row="#EEF2F8",
     code_bg="#1B1F27",
     code_text="#D7DCE5",
+    code_muted="#94A3B8",
 )
 
 DARK = Palette(
@@ -108,16 +116,19 @@ DARK = Palette(
     surface_sunken="#242A35",
     border="#2A303B",
     border_strong="#3A424F",
+    control_border="#6F7D92",
     text="#E6EAF2",
     text_muted="#94A3B8",
     text_inverse="#FFFFFF",
     primary="#3B82F6",
-    primary_hover="#60A5FA",
-    primary_pressed="#2563EB",
+    primary_fill="#2563EB",
+    primary_fill_hover="#1D4ED8",
+    primary_fill_pressed="#1E40AF",
     primary_soft="#1B2941",
     primary_soft_text="#93C5FD",
     danger="#E5484D",
-    danger_hover="#F16A6E",
+    danger_fill="#DC2626",
+    danger_fill_hover="#B91C1C",
     danger_soft="#2E1A1C",
     danger_soft_text="#FCA5A5",
     success_soft="#132A1F",
@@ -131,6 +142,7 @@ DARK = Palette(
     group_row="#1F2531",
     code_bg="#0B0E13",
     code_text="#C9D1DC",
+    code_muted="#94A3B8",
 )
 
 # ألوان تمييز المجموعات — تُستخدم كنقطة/مربّع صغير لا كخلفية للصف كله،
@@ -239,6 +251,7 @@ QToolButton:checked {{
     color: {p.primary_soft_text};
     border-color: {p.primary_soft};
 }}
+QToolButton:focus {{ border-color: {p.primary}; }}
 QToolButton:disabled {{ color: {p.disabled_text}; }}
 QToolButton#iconOnly {{ padding: 6px; }}
 
@@ -291,36 +304,39 @@ QPushButton {{
 }}
 QPushButton:hover {{ background: {p.surface_alt}; border-color: {p.text_muted}; }}
 QPushButton:pressed {{ background: {p.surface_sunken}; }}
-QPushButton:focus {{ border-color: {p.primary}; }}
+/* التركيز: حدّ أعرض بلون يباين الزر، والحشوة تنقص بقدره فلا يقفز التخطيط */
+QPushButton:focus {{ border: 2px solid {p.primary}; padding: 7px 13px; }}
 QPushButton:disabled {{
     background: {p.disabled_bg};
     color: {p.disabled_text};
     border-color: {p.border};
 }}
 QPushButton[variant="primary"] {{
-    background: {p.primary};
+    background: {p.primary_fill};
     color: {p.text_inverse};
-    border-color: {p.primary};
+    border-color: {p.primary_fill};
 }}
 QPushButton[variant="primary"]:hover {{
-    background: {p.primary_hover};
-    border-color: {p.primary_hover};
+    background: {p.primary_fill_hover};
+    border-color: {p.primary_fill_hover};
 }}
-QPushButton[variant="primary"]:pressed {{ background: {p.primary_pressed}; }}
+QPushButton[variant="primary"]:pressed {{ background: {p.primary_fill_pressed}; }}
+QPushButton[variant="primary"]:focus {{ border: 2px solid {p.text}; }}
 QPushButton[variant="primary"]:disabled {{
     background: {p.disabled_bg};
     color: {p.disabled_text};
     border-color: {p.border};
 }}
 QPushButton[variant="danger"] {{
-    background: {p.danger};
+    background: {p.danger_fill};
     color: {p.text_inverse};
-    border-color: {p.danger};
+    border-color: {p.danger_fill};
 }}
 QPushButton[variant="danger"]:hover {{
-    background: {p.danger_hover};
-    border-color: {p.danger_hover};
+    background: {p.danger_fill_hover};
+    border-color: {p.danger_fill_hover};
 }}
+QPushButton[variant="danger"]:focus {{ border: 2px solid {p.text}; }}
 QPushButton[variant="danger"]:disabled {{
     background: {p.disabled_bg};
     color: {p.disabled_text};
@@ -333,12 +349,14 @@ QPushButton[variant="ghost"] {{
     font-weight: 500;
 }}
 QPushButton[variant="ghost"]:hover {{ background: {p.surface_alt}; color: {p.text}; }}
+QPushButton[variant="ghost"]:focus {{ border: 2px solid {p.primary}; color: {p.text}; }}
 QPushButton[variant="ghost"]:disabled {{
     background: transparent;
     border-color: transparent;
     color: {p.disabled_text};
 }}
 QPushButton[size="cta"] {{ padding: 11px 24px; font-size: 14px; }}
+QPushButton[size="cta"]:focus {{ padding: 10px 23px; }}
 
 /* ── الحقول ──────────────────────────────────────────────────────── */
 QLineEdit, QDoubleSpinBox, QSpinBox, QComboBox, QTextEdit, QPlainTextEdit {{
@@ -347,11 +365,11 @@ QLineEdit, QDoubleSpinBox, QSpinBox, QComboBox, QTextEdit, QPlainTextEdit {{
     border: 1px solid {p.border_strong};
     border-radius: {RADIUS_SM}px;
     padding: 7px 10px;
-    selection-background-color: {p.primary};
+    selection-background-color: {p.primary_fill};
     selection-color: {p.text_inverse};
 }}
 QLineEdit:focus, QDoubleSpinBox:focus, QSpinBox:focus,
-QComboBox:focus, QTextEdit:focus {{ border-color: {p.primary}; }}
+QComboBox:focus, QTextEdit:focus {{ border: 2px solid {p.primary}; padding: 6px 9px; }}
 QLineEdit:read-only {{ background: {p.surface_alt}; }}
 QLineEdit:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {{
     background: {p.disabled_bg};
@@ -385,21 +403,27 @@ QCheckBox {{ spacing: 8px; }}
 QCheckBox::indicator, QTreeView::indicator {{
     width: 17px;
     height: 17px;
-    border: 1px solid {p.border_strong};
+    border: 1px solid {p.control_border};
     border-radius: {RADIUS_XS}px;
     background: {p.surface};
 }}
 QCheckBox::indicator:hover, QTreeView::indicator:hover {{ border-color: {p.primary}; }}
 QCheckBox::indicator:checked, QTreeView::indicator:checked {{
-    background: {p.primary};
-    border-color: {p.primary};
+    background: {p.primary_fill};
+    border-color: {p.primary_fill};
     {image(check_mark)}
 }}
 QCheckBox::indicator:indeterminate, QTreeView::indicator:indeterminate {{
-    background: {p.primary};
-    border-color: {p.primary};
+    background: {p.primary_fill};
+    border-color: {p.primary_fill};
     {image(dash_mark)}
 }}
+QCheckBox::indicator:focus {{
+    width: 15px;
+    height: 15px;
+    border: 2px solid {p.primary};
+}}
+QCheckBox::indicator:checked:focus {{ border-color: {p.text}; }}
 QCheckBox::indicator:disabled, QTreeView::indicator:disabled {{
     background: {p.disabled_bg};
     border-color: {p.border};
@@ -413,6 +437,7 @@ QTreeWidget, QTreeView, QListWidget, QListView {{
     border-radius: {RADIUS_MD}px;
     padding: 2px;
 }}
+QTreeView:focus, QListView:focus {{ border-color: {p.primary}; }}
 QTreeView::item, QListView::item {{
     min-height: 25px;
     padding: 3px 4px;

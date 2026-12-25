@@ -12,6 +12,18 @@ from .fileinfo import FileInfo
 from .formats import format_bytes
 
 
+# اسم ملف على Linux قد يحوي بايتات ليست UTF-8 (أرشيف قديم بترميز cp1256)،
+# فتُكتب مهرَّبة بدل أن يفشل التقرير كله
+_ENCODE_ERRORS = "backslashreplace"
+
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe(text: str) -> str:
+    """منع برامج الجداول من تفسير اسم ملف مثل «=1+1.txt» كمعادلة."""
+    return f"'{text}" if text.startswith(_FORMULA_PREFIXES) else text
+
+
 def print_text_report(groups: list[list[FileInfo]], out: TextIO | None = None) -> None:
     # لا نقيّد بـ sys.stdout وقت الاستيراد حتى تعمل إعادة التوجيه (والاختبارات)
     if out is None:
@@ -35,13 +47,13 @@ def print_text_report(groups: list[list[FileInfo]], out: TextIO | None = None) -
 
 
 def write_txt(groups: list[list[FileInfo]], path: str) -> None:
-    with open(path, "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8", errors=_ENCODE_ERRORS) as f:
         print_text_report(groups, out=f)
 
 
 def write_csv(groups: list[list[FileInfo]], path: str) -> None:
     # utf-8-sig: يجعل العربية تظهر صحيحة في Excel
-    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+    with open(path, "w", encoding="utf-8-sig", errors=_ENCODE_ERRORS, newline="") as f:
         writer = csv.writer(f)
         writer.writerow(
             ["group", "name", "size_bytes", "size_readable", "extension", "path"]
@@ -49,7 +61,8 @@ def write_csv(groups: list[list[FileInfo]], path: str) -> None:
         for i, grp in enumerate(groups, 1):
             for x in grp:
                 writer.writerow(
-                    [i, x.name, x.size, format_bytes(x.size), x.ext, x.path]
+                    [i, _csv_safe(x.name), x.size, format_bytes(x.size),
+                     _csv_safe(x.ext), _csv_safe(x.path)]
                 )
 
 
@@ -64,7 +77,7 @@ def write_json(groups: list[list[FileInfo]], path: str) -> None:
             for grp in groups
         ],
     }
-    with open(path, "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8", errors=_ENCODE_ERRORS) as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
 

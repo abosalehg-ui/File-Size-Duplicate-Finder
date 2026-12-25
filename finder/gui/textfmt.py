@@ -38,27 +38,40 @@ def join(parts: list[str], sep: str = "   ·   ") -> str:
     return f"{_RLM}{sep}{_RLM}".join(part for part in parts if part)
 
 
+def _count(count: int, none: str, one: str, two: str, few: str, many: str) -> str:
+    if count == 0:
+        return none
+    if count == 1:
+        return one
+    if count == 2:
+        return two
+    if 3 <= count % 100 <= 10:
+        return f"{num(count)} {few}"
+    # 100، 101، 102، 200…: تمييز المئة مفرد مجرور لا منصوب
+    if count % 100 < 3:
+        return f"{num(count)} {one.split()[0]}"
+    return f"{num(count)} {many}"
+
+
 def count_files(count: int) -> str:
     """صياغة عدد الملفات صياغةً عربية سليمة (مفرد/مثنى/جمع)."""
-    if count == 0:
-        return "لا ملفات"
-    if count == 1:
-        return "ملف واحد"
-    if count == 2:
-        return "ملفان"
-    if count <= 10:
-        return f"{num(count)} ملفات"
-    return f"{num(count)} ملفاً"
+    return _count(count, "لا ملفات", "ملف واحد", "ملفان", "ملفات", "ملفاً")
 
 
 def count_groups(count: int) -> str:
     """صياغة عدد المجموعات صياغةً عربية سليمة."""
-    if count == 0:
-        return "لا مجموعات"
-    if count == 1:
-        return "مجموعة واحدة"
-    if count == 2:
-        return "مجموعتان"
-    if count <= 10:
-        return f"{num(count)} مجموعات"
-    return f"{num(count)} مجموعة"
+    return _count(
+        count, "لا مجموعات", "مجموعة واحدة", "مجموعتان", "مجموعات", "مجموعة"
+    )
+
+
+def count_paths(count: int) -> str:
+    """صياغة عدد المسارات صياغةً عربية سليمة."""
+    return _count(count, "لا مسارات", "مسار واحد", "مساران", "مسارات", "مساراً")
+
+
+def count_operations(count: int) -> str:
+    """صياغة عدد العمليات صياغةً عربية سليمة."""
+    return _count(
+        count, "لا عمليات", "عملية واحدة", "عمليتان", "عمليات", "عملية"
+    )

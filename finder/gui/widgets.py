@@ -6,12 +6,19 @@
 
 from __future__ import annotations
 
+import html
+
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
 from . import icons, theme
+
+
+def safe_tooltip(text: str) -> str:
+    """تلميح يعرض النص حرفياً: Qt يفسّر اسم ملف فيه وسوم كأنه HTML."""
+    return f"<span>{html.escape(text)}</span>" if "<" in text else text
 
 
 def apply_variant(button: QPushButton, variant: str = "", size: str = "") -> QPushButton:
@@ -95,6 +102,9 @@ class StatChip(QFrame):
     def set_value(self, value: str) -> None:
         self._value.setText(value)
 
+    def set_label(self, label: str) -> None:
+        self._label.setText(label)
+
     def retheme(self, dark: bool, accent: str = "") -> None:
         p = theme.palette(dark)
         self._icon.setPixmap(
@@ -166,14 +176,16 @@ class FieldRow(QWidget):
         self._label = QLabel(label)
         self._label.setObjectName("fieldLabel")
         self._label.setMinimumWidth(74)
-        self._label.setAlignment(Qt.AlignRight | Qt.AlignTop)
+        # AlignAbsolute: بدونها يعكس Qt اليمين إلى يسار في واجهة RTL
+        self._label.setAlignment(Qt.AlignRight | Qt.AlignAbsolute | Qt.AlignTop)
         layout.addWidget(self._label, 0)
         self._value = QLabel("—")
         self._value.setObjectName("fieldValue")
+        self._value.setTextFormat(Qt.PlainText)      # اسم ملف، لا HTML
         self._value.setWordWrap(True)
         self._value.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self._value, 1)
 
     def set_value(self, value: str, tooltip: str = "") -> None:
         self._value.setText(value or "—")
-        self._value.setToolTip(tooltip or value)
+        self._value.setToolTip(safe_tooltip(tooltip or value))
