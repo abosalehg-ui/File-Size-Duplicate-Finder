@@ -57,9 +57,15 @@ class ElidedLabel(QLabel):
         floor = self.fontMetrics().averageCharWidth() * self.MIN_CHARS
         return QSize(min(full.width(), floor), full.height())
 
+    def shown_text(self) -> str:
+        """ما يُرسم فعلاً بالعرض الحالي."""
+        return self.fontMetrics().elidedText(
+            self.text(), Qt.ElideRight, self.contentsRect().width()
+        )
+
     def paintEvent(self, event) -> None:
         rect = self.contentsRect()
-        shown = self.fontMetrics().elidedText(self.text(), Qt.ElideRight, rect.width())
+        shown = self.shown_text()
         if shown == self.text():
             super().paintEvent(event)
             return

@@ -41,6 +41,10 @@ jobs:
       - name: Lint (ruff)
         run: ruff check finder tests file_size_duplicate_finder.py file_finder_cli.py
       - name: Tests (pytest)
+        env:
+          # offscreen على ويندوز لا يحمّل خطوط النظام من نفسه، فتُقاس الواجهة
+          # بمربعات بدل الحروف؛ على Linux القيمة فارغة وfontconfig يتولى الأمر
+          QT_QPA_FONTDIR: ${{ runner.os == 'Windows' && 'C:\Windows\Fonts' || '' }}
         run: pytest -rs
       - name: GUI tests must not be skipped
         # حارس: لو غاب PyQt5 لاحقاً لسبب ما، يفشل الـ CI بدل أن ينجح صامتاً

@@ -359,11 +359,11 @@ def test_elided_label_shrinks_but_keeps_full_text(app):
     label.resize(label.sizeHint())
     label.show()
     app.processEvents()
-    full = label.grab().toImage()
+    assert label.shown_text() == text
     label.resize(label.width() // 2, label.height())
-    app.processEvents()
-    clipped = label.grab().toImage()
-    assert clipped != full.copy(clipped.rect())          # رُسم مختصراً لا مقصوصاً
+    # النص لا البكسل: وضع offscreen على ويندوز قد يعمل بلا خطوط فتتشابه الصور
+    assert label.shown_text() != text and label.shown_text().endswith("…")
+    assert not label.grab().isNull()                     # مسار الرسم المختصر يعمل
     assert label.text() == text and text in label.toolTip()
 
 

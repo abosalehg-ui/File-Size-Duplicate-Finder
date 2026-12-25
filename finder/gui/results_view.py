@@ -154,7 +154,7 @@ class ResultsViewMixin:
             filter_row.addWidget(button)
 
         # هنا لا في صف التحديد: حقل الفلتر يتقلص، وصف الأزرار لا يتقلص فيفرض
-        # أدنى عرض للنافذة (خطوط ويندوز الأعرض كانت تتجاوز به 1024)
+        # أدنى عرض للنافذة (والخط الأعرض يتجاوز به 1024)
         export_btn = apply_variant(QPushButton("تصدير"), "ghost")
         self._bind(export_btn, self.act_export)
         self._reg_icon(export_btn, "download", "muted", theme.ICON_SM)
