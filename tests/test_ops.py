@@ -1,7 +1,10 @@
 import os
 
+import pytest
+
 from finder.core.fileinfo import FileInfo
-from finder.ops.operations import move_groups, restore_batch
+from finder.ops import operations
+from finder.ops.operations import move_groups, restore_batch, trash_groups
 
 
 def test_move_creates_group_folders(tmp_path, make_file, file_info):
@@ -10,7 +13,7 @@ def test_move_creates_group_folders(tmp_path, make_file, file_info):
     result = move_groups([[a, b]], str(tmp_path), "op1")
     assert result["moved_count"] == 2
     assert result["error_files"] == []
-    dest_dir = tmp_path / "duplicates_sorted" / "folder_1"
+    dest_dir = os.path.join(result["dest_folder"], "folder_1")
     assert sorted(os.listdir(dest_dir)) == ["a.txt", "b.txt"]
     assert not os.path.exists(a.path)
 
@@ -20,7 +23,7 @@ def test_move_name_collision_renamed(tmp_path, make_file, file_info):
     b = file_info(make_file("y/same.txt", b"22"))
     result = move_groups([[a, b]], str(tmp_path), "op2")
     assert result["moved_count"] == 2
-    dest_dir = tmp_path / "duplicates_sorted" / "folder_1"
+    dest_dir = os.path.join(result["dest_folder"], "folder_1")
     names = sorted(os.listdir(dest_dir))
     assert "same.txt" in names and "same_1.txt" in names
 
@@ -30,7 +33,8 @@ def test_move_missing_file_reported(tmp_path):
                      size=0, ext=".txt", mtime=0)
     result = move_groups([[ghost]], str(tmp_path), "op3")
     assert result["moved_count"] == 0
-    assert result["error_files"] == ["ghost.txt"]
+    assert result["error_files"] == ["ghost.txt (لم يعد موجوداً)"]
+    assert not os.path.exists(tmp_path / "duplicates_sorted")   # لا مجلدات فارغة
 
 
 def test_restore_returns_files(tmp_path, make_file, file_info):
@@ -154,3 +158,102 @@ def test_restore_cancel_keeps_remaining(tmp_path, make_file, file_info):
     }, cancel=token)
     assert restore["cancelled"] is True
     assert len(restore["failed_ops"]) == 3
+
+
+def test_each_operation_gets_its_own_folder(tmp_path, make_file, file_info):
+    first = move_groups([[file_info(make_file("a.txt"))]], str(tmp_path), "opA")
+    second = move_groups([[file_info(make_file("b.txt"))]], str(tmp_path), "opB")
+    assert first["dest_folder"] != second["dest_folder"]
+    restore_batch(first)
+    assert os.path.isdir(second["dest_folder"])      # إرجاع عملية لا يمس أخرى
+    restore_batch(second)
+    assert not os.path.exists(tmp_path / "duplicates_sorted")
+
+
+def test_restore_reports_renamed_files(tmp_path, make_file, file_info):
+    moved = move_groups([[file_info(make_file("a.txt", b"old"))]], str(tmp_path), "op")
+    make_file("a.txt", b"new")
+    renamed = restore_batch(moved)["renamed"]
+    assert len(renamed) == 1 and "a_restored_1.txt" in renamed[0]
+
+
+# ── التحقق قبل التنفيذ والسلة ────────────────────────────────────────────
+@pytest.fixture
+def fake_trash(monkeypatch):
+    """سلة وهمية: تحذف الملف فعلاً وتسجّل مساره، ولا تلمس سلة النظام."""
+    sent = []
+
+    def send(path):
+        if "locked" in path:
+            raise PermissionError("in use")
+        os.remove(path)
+        sent.append(path)
+
+    monkeypatch.setattr(operations, "send2trash", send, raising=False)
+    monkeypatch.setattr(operations, "TRASH_AVAILABLE", True)
+    return sent
+
+
+def test_trash_sends_files_and_reports_failures(make_file, file_info, fake_trash):
+    ok = file_info(make_file("a.bin", b"12345"))
+    locked = file_info(make_file("locked.bin", b"12345"))
+    result = trash_groups([[ok, locked]])
+    assert fake_trash == [ok.path] == result["trashed_paths"]
+    assert result["total_size"] == 5
+    assert len(result["failed"]) == 1 and "in use" in result["failed"][0]
+
+
+def test_trash_unavailable_raises(monkeypatch):
+    monkeypatch.setattr(operations, "TRASH_AVAILABLE", False)
+    with pytest.raises(RuntimeError):
+        trash_groups([])
+
+
+def test_trash_cancel_stops_early(make_file, file_info, fake_trash):
+    from finder.core.cancel import CancelToken
+
+    token = CancelToken()
+    files = [file_info(make_file(f"f{i}", b"x")) for i in range(4)]
+    result = trash_groups([files], cancel=token,
+                          progress=lambda done, total: done == 2 and token.cancel())
+    assert result["cancelled"] is True and len(fake_trash) == 2
+
+
+def test_changed_file_is_never_trashed(make_file, file_info, fake_trash):
+    info = file_info(make_file("a.txt", b"copy"))
+    make_file("a.txt", b"new unique work")
+    result = trash_groups([[info]])
+    assert os.path.exists(info.path)
+    assert "تغيّر" in result["failed"][0]
+
+
+@pytest.mark.parametrize("damage", ["delete", "modify"])
+def test_last_copy_is_kept_when_keeper_is_gone(make_file, file_info, fake_trash, damage):
+    chosen = file_info(make_file("a.txt", b"same"))
+    keeper = file_info(make_file("b.txt", b"same"))
+    if damage == "delete":
+        os.remove(keeper.path)
+    else:
+        make_file("b.txt", b"something else")
+    result = trash_groups([[chosen]], keepers=[[keeper]])
+    assert os.path.exists(chosen.path)
+    assert len(result["failed"]) == 1
+
+
+def test_one_intact_keeper_is_enough(make_file, file_info, fake_trash):
+    chosen, gone, keeper = (file_info(make_file(n, b"same")) for n in "abc")
+    os.remove(gone.path)
+    assert trash_groups([[chosen]], keepers=[[gone, keeper]])["trashed_count"] == 1
+
+
+def test_whole_group_allowed_when_acknowledged(make_file, file_info, fake_trash):
+    files = [file_info(make_file(n, b"same")) for n in "ab"]
+    assert trash_groups([files], keepers=[[]])["trashed_count"] == 2
+
+
+def test_move_also_respects_keepers(tmp_path, make_file, file_info):
+    chosen = file_info(make_file("a.txt", b"same"))
+    keeper = file_info(make_file("b.txt", b"same"))
+    os.remove(keeper.path)
+    result = move_groups([[chosen]], str(tmp_path), "op", keepers=[[keeper]])
+    assert result["moved_count"] == 0 and os.path.exists(chosen.path)

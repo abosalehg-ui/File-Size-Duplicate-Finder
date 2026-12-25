@@ -46,7 +46,13 @@ def app_data_dir() -> str:
             os.path.expanduser("~"), ".local", "share"
         )
         base = os.path.join(root, APP_DIR_NAME)
-    os.makedirs(base, exist_ok=True)
+    # المحتوى مسارات ملفات المستخدم: المجلد له وحده (لا أثر للوضع على Windows)
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    if not override and os.name == "posix":
+        try:
+            os.chmod(base, 0o700)     # مجلد أنشأته نسخة سابقة بصلاحية أوسع
+        except OSError:
+            pass
     return base
 
 

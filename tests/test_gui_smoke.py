@@ -12,45 +12,14 @@ import pytest
 
 pytest.importorskip("PyQt5", reason="الواجهة تحتاج PyQt5")
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
 from PyQt5.QtCore import Qt  # noqa: E402
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 from finder.core.fileinfo import FileInfo  # noqa: E402
 from finder.gui import icons, theme  # noqa: E402
+from finder.gui.results_model import COL_CHECK, COL_NAME, COL_SIZE  # noqa: E402
 
-
-@pytest.fixture(scope="module")
-def app():
-    instance = QApplication.instance() or QApplication([])
-    instance.setLayoutDirection(Qt.RightToLeft)
-    return instance
-
-
-@pytest.fixture
-def window(app, tmp_path, monkeypatch):
-    """نافذة معزولة: HOME مؤقت حتى لا تُلمس إعدادات المستخدم ولا سجله."""
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    from finder.gui.main_window import FileSizeDuplicateFinder
-
-    win = FileSizeDuplicateFinder()
-    yield win
-    win.close()
-
-
-def _groups(tmp_path, count=3, per_group=3):
-    groups = []
-    for gi in range(count):
-        payload = bytes([gi]) * (1024 * (gi + 1))
-        files = []
-        for k in range(per_group):
-            path = tmp_path / f"g{gi}_copy{k}.bin"
-            path.write_bytes(payload)
-            files.append(FileInfo.from_path(str(path)))
-        groups.append(files)
-    return groups
+from .gui_helpers import confirm_dry_run, sample_groups, show, wait_for  # noqa: E402
 
 
 # ── الثيم والأيقونات ─────────────────────────────────────────────────────
@@ -99,21 +68,19 @@ def test_theme_toggle_switches_stylesheet_and_icon(window):
 
 
 def test_results_populate_tree_and_stats(window, tmp_path):
-    groups = _groups(tmp_path)
-    window.similar_groups = groups
-    window.display_results(groups)
+    groups = sample_groups(tmp_path)
+    show(window, groups)
     assert window.results_stack.currentWidget() is window.results_tree
-    assert window.results_tree.topLevelItemCount() == 3
+    assert window.results_model.rowCount() == 3
     assert window.stat_groups._value.text() == "3"
     assert window.stat_files._value.text() == "9"
 
 
 def test_select_all_enables_destructive_actions(window, tmp_path):
-    groups = _groups(tmp_path)
-    window.similar_groups = groups
-    window.display_results(groups)
+    groups = sample_groups(tmp_path)
+    show(window, groups)
     window.select_all()
-    selected, fully = window.get_selected()
+    selected, _keepers, fully = window.get_selected()
     assert sum(len(g) for g in selected) == 9
     assert fully == 3                      # كل المجموعات محددة بالكامل
     assert window.move_btn.isEnabled()
@@ -125,9 +92,8 @@ def test_select_all_enables_destructive_actions(window, tmp_path):
 
 def test_select_all_in_text_field_selects_text_not_files(window, tmp_path):
     """Ctrl+A داخل حقل نصي يبقى «تحديد النص» — لا يقلب كل الملفات محدَّدة."""
-    groups = _groups(tmp_path)
-    window.similar_groups = groups
-    window.display_results(groups)
+    groups = sample_groups(tmp_path)
+    show(window, groups)
     window.show()
     window.filter_input.setFocus()
     if QApplication.focusWidget() is not window.filter_input:
@@ -135,58 +101,54 @@ def test_select_all_in_text_field_selects_text_not_files(window, tmp_path):
     window.filter_input.setText("g0_")
     window.select_all()
     assert window.filter_input.selectedText() == "g0_"
-    assert window.get_selected() == ([], 0)
+    assert window.get_selected() == ([], [], 0)
 
 
 def test_smart_select_always_keeps_one_per_group(window, tmp_path):
-    groups = _groups(tmp_path)
-    window.similar_groups = groups
-    window.display_results(groups)
+    groups = sample_groups(tmp_path)
+    show(window, groups)
     window.smart_select("newest")
-    selected, fully = window.get_selected()
+    selected, keepers, fully = window.get_selected()
+    assert all(len(rest) == 1 for rest in keepers)
     assert fully == 0                      # لم تُحدَّد مجموعة بالكامل
     assert all(len(g) == 2 for g in selected)
 
 
 def test_filter_limits_operations_to_visible_rows(window, tmp_path):
-    groups = _groups(tmp_path)
-    window.similar_groups = groups
-    window.display_results(groups)
+    groups = sample_groups(tmp_path)
+    show(window, groups)
     window.filter_input.setText("g0_")
     window.select_all()
-    selected, _ = window.get_selected()
+    selected = window.get_selected().groups
     # التحديد لا يتجاوز ما يراه المستخدم
     assert len(selected) == 1
     assert all(f.name.startswith("g0_") for f in selected[0])
 
 
 def test_filter_with_no_match_shows_placeholder(window, tmp_path):
-    groups = _groups(tmp_path)
-    window.similar_groups = groups
-    window.display_results(groups)
+    groups = sample_groups(tmp_path)
+    show(window, groups)
     window.filter_input.setText("لا-يوجد")
     assert window.results_stack.currentWidget() is window.placeholder
-    assert window.get_selected() == ([], 0)
+    assert window.get_selected() == ([], [], 0)
 
 
 def test_size_column_sorts_numerically(window, tmp_path):
-    groups = _groups(tmp_path, count=3, per_group=2)
-    window.similar_groups = groups
-    window.display_results(groups)
-    window.results_tree.sortItems(2, Qt.DescendingOrder)
-    sizes = [
-        window.results_tree.topLevelItem(i).data(2, 0x0101)  # SORT_ROLE
-        for i in range(window.results_tree.topLevelItemCount())
-    ]
+    groups = sample_groups(tmp_path, count=3, per_group=2)
+    show(window, groups)
+    model = window.results_model
+    window.results_tree.sortByColumn(COL_SIZE, Qt.DescendingOrder)
+    sizes = [node.size for node in model.shown_groups()]
     assert sizes == sorted(sizes, reverse=True)
+    window.results_tree.sortByColumn(COL_SIZE, Qt.AscendingOrder)
+    assert [node.size for node in model.shown_groups()] == sorted(sizes)
 
 
 def test_preview_fills_fields_on_selection(window, tmp_path):
-    groups = _groups(tmp_path)
-    window.similar_groups = groups
-    window.display_results(groups)
-    first_file = window.results_tree.topLevelItem(0).child(0)
-    window.results_tree.setCurrentItem(first_file)
+    groups = sample_groups(tmp_path)
+    show(window, groups)
+    model = window.results_model
+    window.results_tree.setCurrentIndex(model.index(0, COL_NAME, model.index(0, 0)))
     assert window.preview_stack.currentIndex() == 1
     assert groups[0][0].name in window.preview_fields["name"]._value.text()
 
@@ -196,10 +158,9 @@ def test_log_panel_never_overlaps_results_rows(app, window, tmp_path):
 
     كانت بطاقة النتائج تتجاوز مساحتها فتُرسم أزرار التحديد فوق صفوف الشجرة.
     """
-    groups = _groups(tmp_path)
-    window.similar_groups = groups
-    window.display_results(groups)
-    window.resize(window.minimumWidth(), window.minimumHeight())
+    groups = sample_groups(tmp_path)
+    show(window, groups)
+    window.resize(1, 1)                     # يتوقف Qt عند الحد الأدنى للتخطيط
     window.act_log.setChecked(True)
     window.show()
     app.processEvents()
@@ -225,11 +186,6 @@ def test_busy_state_turns_primary_button_into_stop(window):
 
 
 # ── العمليات والإيقاف ────────────────────────────────────────────────────
-def _wait_for(worker, app):
-    worker.wait()
-    app.processEvents()
-
-
 def test_worker_emits_result_even_when_cancelled(app):
     """عقد Worker: النتيجة الجزئية تصل دائماً — رميُها يعني ملفات بلا سجل."""
     from finder.gui.workers import Worker
@@ -244,7 +200,7 @@ def test_worker_emits_result_even_when_cancelled(app):
     worker.finished_ok.connect(lambda r: got.update(ok=r))
     worker.cancelled.connect(lambda: got.update(cancelled=True))
     worker.start()
-    _wait_for(worker, app)
+    wait_for(worker, app)
     assert got["ok"] == {"cancelled": True, "moved": 3}
     assert got["cancelled"] is False
 
@@ -253,8 +209,6 @@ def test_stop_during_move_records_history_and_unblocks_ui(
     app, window, tmp_path, monkeypatch
 ):
     """الإيقاف في منتصف النقل: ما نُقل يُسجَّل ويبقى قابلاً للإرجاع، والواجهة تتحرر."""
-    from PyQt5.QtWidgets import QMessageBox
-
     import finder.gui.controllers as controllers
 
     src = tmp_path / "src"
@@ -266,19 +220,9 @@ def test_stop_during_move_records_history_and_unblocks_ui(
         group.append(FileInfo.from_path(str(path)))
 
     window._scan_root = str(src)
-    window.similar_groups = [group]
-    window.display_results([group])
+    show(window, [group])
     window.select_all()
-    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
-
-    class AutoConfirm:
-        def __init__(self, *a, **k):
-            self.confirmed = True
-
-        def exec_(self):
-            return 1
-
-    monkeypatch.setattr(controllers, "DryRunDialog", AutoConfirm)
+    confirm_dry_run(monkeypatch)
 
     # إيقاف بعد نقل 5 ملفات (move_groups تفحص الإلغاء قبل كل ملف)
     real_move = controllers.move_groups
@@ -293,9 +237,9 @@ def test_stop_during_move_records_history_and_unblocks_ui(
     monkeypatch.setattr(controllers, "move_groups", move_then_stop)
     window.move_files()
     for worker in list(window._workers):
-        _wait_for(worker, app)
+        wait_for(worker, app)
 
-    moved_dir = src / "duplicates_sorted" / "folder_1"
+    (moved_dir,) = src.glob("duplicates_sorted/*/folder_1")
     assert len(os.listdir(moved_dir)) == 5
     assert window._busy is False                       # لا تعليق على «جاري الإيقاف»
     restorable = window.history_store.restorable()
@@ -303,33 +247,21 @@ def test_stop_during_move_records_history_and_unblocks_ui(
     assert len(restorable[0]["operations"]) == 5       # كل ملف منقول قابل للإرجاع
 
 
-def test_move_not_started_when_intent_cannot_be_saved(window, tmp_path, monkeypatch):
-    from PyQt5.QtWidgets import QMessageBox
-
-    import finder.gui.controllers as controllers
-
-    groups = _groups(tmp_path)
-    window.similar_groups = groups
-    window.display_results(groups)
+def test_move_not_started_when_intent_cannot_be_saved(
+    window, tmp_path, monkeypatch, messages
+):
+    groups = sample_groups(tmp_path)
+    show(window, groups)
     window.select_all()
 
-    class AutoConfirm:
-        def __init__(self, *a, **k):
-            self.confirmed = True
-
-        def exec_(self):
-            return 1
-
-    errors = []
-    monkeypatch.setattr(controllers, "DryRunDialog", AutoConfirm)
-    monkeypatch.setattr(QMessageBox, "critical", lambda *a, **k: errors.append(a))
+    confirm_dry_run(monkeypatch)
 
     def full_disk(*a, **k):
         raise OSError("No space left on device")
 
     monkeypatch.setattr(window.history_store, "begin_intent", full_disk)
     window.move_files()
-    assert errors, "يجب إظهار رسالة خطأ"
+    assert messages, "يجب إظهار رسالة خطأ"
     assert not window._workers and not window._busy
     assert all(os.path.exists(f.path) for g in groups for f in g)
 
@@ -337,7 +269,7 @@ def test_move_not_started_when_intent_cannot_be_saved(window, tmp_path, monkeypa
 def test_destructive_dry_run_defaults_to_cancel(app, tmp_path):
     from finder.gui.dialogs import DryRunDialog
 
-    groups = _groups(tmp_path, count=1, per_group=2)
+    groups = sample_groups(tmp_path, count=1, per_group=2)
     trash = DryRunDialog(groups, "سلة", destructive=True)
     assert not trash.confirm_btn.isDefault()
     move = DryRunDialog(groups, "عزل", destructive=False)
@@ -345,16 +277,14 @@ def test_destructive_dry_run_defaults_to_cancel(app, tmp_path):
 
 
 def test_single_click_updates_summary_incrementally(app, window, tmp_path):
-    groups = _groups(tmp_path)
-    window.similar_groups = groups
-    window.display_results(groups)
-    child = window.results_tree.topLevelItem(0).child(0)
-    child.setCheckState(0, Qt.Checked)
-    app.processEvents()                     # المؤقت يدمج النقرات في تحديث واحد
+    groups = sample_groups(tmp_path)
+    show(window, groups)
+    model = window.results_model
+    child = model.index(0, COL_CHECK, model.index(0, 0))
+    model.setData(child, Qt.Checked, Qt.CheckStateRole)
     assert "ملف واحد" in window.selection_summary.text()
     assert window.move_btn.isEnabled()
-    child.setCheckState(0, Qt.Unchecked)
-    app.processEvents()
+    model.setData(child, Qt.Unchecked, Qt.CheckStateRole)
     assert not window.move_btn.isEnabled()
 
 
@@ -363,14 +293,12 @@ def test_log_message_escapes_html(window):
     assert "<b>not bold</b> & path" in window.log_text.toPlainText()
 
 
-def test_save_log_reports_write_error(window, tmp_path, monkeypatch):
-    from PyQt5.QtWidgets import QFileDialog, QMessageBox
+def test_save_log_reports_write_error(window, tmp_path, monkeypatch, messages):
+    from PyQt5.QtWidgets import QFileDialog
 
     target = tmp_path / "missing-dir" / "log.txt"
     monkeypatch.setattr(
         QFileDialog, "getSaveFileName", lambda *a, **k: (str(target), "")
     )
-    errors = []
-    monkeypatch.setattr(QMessageBox, "critical", lambda *a, **k: errors.append(a))
     window.save_log()                       # لا انهيار من استثناء داخل slot
-    assert errors
+    assert messages

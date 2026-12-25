@@ -21,26 +21,27 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from PyQt5.QtCore import QSettings, QSize, Qt
+from PyQt5.QtCore import QLockFile, QSettings, QSize, Qt
 from PyQt5.QtGui import QFont, QIcon, QKeySequence
 from PyQt5.QtWidgets import (
     QAction, QApplication, QCheckBox, QComboBox, QDockWidget,
     QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar,
-    QPushButton, QSizePolicy, QSplitter, QStatusBar,
+    QPushButton, QSizePolicy, QSpinBox, QSplitter, QStatusBar,
     QToolBar, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from .. import APP_NAME, __version__
 from ..core.fileinfo import FileInfo
 from ..core.hashing import MODE_FULL, MODE_PARTIAL, MODE_SIZE
+from ..core.paths import DATA_DIR_ENV, app_data_dir
 from ..ops.history import HistoryStore
 from ..ops.operations import TRASH_AVAILABLE
 from . import icons, theme
 from .controllers import OperationsMixin
 from .dialogs import AboutDialog, GuideDialog
 from .results_view import ResultsViewMixin
-from .widgets import Card, apply_variant
+from .widgets import Card, ElidedLabel, apply_variant
 from .workers import Worker
 
 # وصف كل وضع كشف — يظهر تحت الخيارات فلا يحتاج المستخدم لتخمين الفرق
@@ -51,10 +52,24 @@ MODE_HINTS = {
 }
 
 
+LOCK_FILE = "app.lock"
+
+
 def _assets_dir() -> Path:
     if hasattr(sys, "_MEIPASS"):  # داخل حزمة PyInstaller
-        return Path(sys._MEIPASS) / "assets"
-    return Path(__file__).resolve().parents[2] / "assets"
+        return Path(sys._MEIPASS) / "finder" / "assets"
+    return Path(__file__).resolve().parents[1] / "assets"
+
+
+def _open_settings() -> QSettings:
+    """إعدادات الواجهة — بجانب بقية البيانات إن حُدِّد مجلدها يدوياً.
+
+    بدون ذلك تكتب الاختبارات والنسخ المحمولة على Windows في سجل النظام.
+    """
+    data_dir = os.environ.get(DATA_DIR_ENV)
+    if data_dir:
+        return QSettings(os.path.join(data_dir, "settings.ini"), QSettings.IniFormat)
+    return QSettings("FileSizeDuplicateFinder", "Settings")
 
 
 def load_app_icon() -> QIcon:
@@ -72,15 +87,15 @@ class FileSizeDuplicateFinder(ResultsViewMixin, OperationsMixin, QMainWindow):
         super().__init__()
         self.similar_groups: list[list[FileInfo]] = []
         self._workers: list[Worker] = []
-        self._updating_checks = False
         self._busy = False
+        # ما نُفِّذ به البحث المعروض، لا ما تعرضه الخيارات الآن
         self._scan_root = ""
+        self._scan_mode = MODE_SIZE
         self._current_preview: FileInfo | None = None
-        self._init_selection_tracking()
         # كل عنصر يحمل أيقونة يُسجَّل هنا ليُعاد تلوينه عند تبديل الثيم
         self._icon_targets: list[tuple[object, str, str, int]] = []
         self._rethemable: list[object] = []
-        self.settings = QSettings("FileSizeDuplicateFinder", "Settings")
+        self.settings = _open_settings()
         self.dark_mode = self.settings.value("dark_mode", False, type=bool)
         self.history_store = HistoryStore()
 
@@ -88,6 +103,18 @@ class FileSizeDuplicateFinder(ResultsViewMixin, OperationsMixin, QMainWindow):
         self.init_ui()
         self.load_settings()
         self.apply_theme()
+        if self.history_store.load_warning:
+            self.log_message(self.history_store.load_warning, "WARNING")
+
+    def show_startup_notices(self):
+        """تنبيهات تحتاج انتباه المستخدم بعد ظهور النافذة."""
+        if self.history_store.load_warning:
+            self._show_message(
+                QMessageBox.Warning, "سجل العمليات",
+                "كان ملف سجل العمليات تالفاً، فاستُعيد ما أمكن منه.\n"
+                "راجع «سجل العمليات والإرجاع» قبل الاعتماد عليه.",
+                details=self.history_store.load_warning,
+            )
 
     # ── سحب وإفلات ───────────────────────────────────────────────────────
     def dragEnterEvent(self, event):
@@ -115,10 +142,8 @@ class FileSizeDuplicateFinder(ResultsViewMixin, OperationsMixin, QMainWindow):
     def init_ui(self):
         self.setWindowTitle(f"{APP_NAME} — v{__version__}")
         self.setWindowIcon(load_app_icon())
-        # عرض أدنى صريح فقط. الطول الأدنى يُحسبه Qt من التخطيط نفسه: لو
-        # فُرض طول أصغر من حاجة التخطيط الحقيقية اقتطع Qt المحتوى فرُسمت
-        # العناصر فوق بعضها (كان يحدث عند فتح لوحة السجل).
-        self.setMinimumWidth(960)
+        # لا مقاس أدنى صريح: يحسبه Qt من التخطيط نفسه. لو فُرض أصغر من حاجة
+        # التخطيط الحقيقية اقتطع Qt المحتوى فرُسمت العناصر فوق بعضها.
         self.resize(1240, 820)
         self.setLayoutDirection(Qt.RightToLeft)
 
@@ -151,7 +176,7 @@ class FileSizeDuplicateFinder(ResultsViewMixin, OperationsMixin, QMainWindow):
         self._build_status_bar()
         self._update_mode_hint()
         self._show_placeholder("initial")
-        self._update_selection_state()
+        self._refresh_selection_summary()
         self.folder_input.setFocus()
 
     # ── الإجراءات (مصدر واحد للقوائم وشريط الأدوات والاختصارات) ─────────
@@ -374,20 +399,10 @@ class FileSizeDuplicateFinder(ResultsViewMixin, OperationsMixin, QMainWindow):
         grid.addWidget(self.folder_input, 0, 1)
         grid.addWidget(browse_btn, 0, 2)
         grid.addLayout(self._build_options_row(), 1, 0, 1, 3)
+        grid.addLayout(self._build_limits_row(), 2, 0, 1, 4)
         grid.addWidget(self.search_btn, 0, 3, 2, 1)
         grid.setColumnStretch(1, 1)
         card.body.addLayout(grid)
-
-        self.mode_hint = QLabel()
-        self.mode_hint.setObjectName("hint")
-        self.mode_hint.setWordWrap(True)
-        hint_row = QHBoxLayout()
-        hint_row.setSpacing(theme.SPACE_SM)
-        self.mode_hint_icon = QLabel()
-        self.mode_hint_icon.setFixedSize(theme.ICON_SM, theme.ICON_SM)
-        hint_row.addWidget(self.mode_hint_icon, 0, Qt.AlignTop)
-        hint_row.addWidget(self.mode_hint, 1)
-        card.body.addLayout(hint_row)
         return card
 
     def _build_options_row(self) -> QHBoxLayout:
@@ -421,8 +436,13 @@ class FileSizeDuplicateFinder(ResultsViewMixin, OperationsMixin, QMainWindow):
             "لا تُجمَّع الملفات إلا إذا اتفقت في الامتداد (‎.jpg مع ‎.jpg)"
         )
         row.addWidget(self.same_ext_check)
+        row.addStretch(1)
+        return row
 
-        row.addWidget(self._vline())
+    def _build_limits_row(self) -> QHBoxLayout:
+        """حدود الحجم، ومعها شرح وضع الكشف المختار."""
+        row = QHBoxLayout()
+        row.setSpacing(theme.SPACE_SM)
 
         threshold_label = QLabel("حد التقارب")
         threshold_label.setObjectName("fieldLabel")
@@ -430,7 +450,7 @@ class FileSizeDuplicateFinder(ResultsViewMixin, OperationsMixin, QMainWindow):
         self.threshold_spin.setRange(0.0, 1000)   # 0 = تطابق حجم دقيق
         self.threshold_spin.setValue(0.0)
         self.threshold_spin.setSingleStep(0.5)
-        self.threshold_spin.setSuffix(" م.ب")
+        self.threshold_spin.setSuffix(" MB")
         self.threshold_spin.setMinimumWidth(104)
         self.threshold_spin.setAccessibleName("حد التقارب بالميجابايت")
         self.threshold_spin.setToolTip(
@@ -439,7 +459,32 @@ class FileSizeDuplicateFinder(ResultsViewMixin, OperationsMixin, QMainWindow):
         self.threshold_spin.valueChanged.connect(self._update_mode_hint)
         row.addWidget(threshold_label)
         row.addWidget(self.threshold_spin)
-        row.addStretch(1)
+
+        min_size_label = QLabel("أصغر حجم")
+        min_size_label.setObjectName("fieldLabel")
+        self.min_size_spin = QSpinBox()
+        self.min_size_spin.setRange(0, 100_000_000)
+        self.min_size_spin.setSingleStep(100)
+        self.min_size_spin.setSuffix(" KB")
+        self.min_size_spin.setSpecialValueText("بلا حد")
+        self.min_size_spin.setMinimumWidth(104)
+        self.min_size_spin.setAccessibleName("أصغر حجم ملف بالكيلوبايت")
+        self.min_size_spin.setToolTip(
+            "تجاهل الملفات الأصغر من هذا الحجم. الملفات الفارغة تُتجاهل دائماً."
+        )
+        row.addWidget(min_size_label)
+        row.addWidget(self.min_size_spin)
+        row.addWidget(self._vline())
+
+        self.mode_hint_icon = QLabel()
+        self.mode_hint_icon.setFixedSize(theme.ICON_SM, theme.ICON_SM)
+        self.mode_hint = QLabel()
+        self.mode_hint.setObjectName("hint")
+        self.mode_hint.setWordWrap(True)
+        # سطران دائماً، فلا يقفز التخطيط عند تبديل وضع الكشف
+        self.mode_hint.setMinimumHeight(2 * self.mode_hint.fontMetrics().lineSpacing())
+        row.addWidget(self.mode_hint_icon)
+        row.addWidget(self.mode_hint, 1)
         return row
 
     def _vline(self) -> QFrame:
@@ -489,7 +534,8 @@ class FileSizeDuplicateFinder(ResultsViewMixin, OperationsMixin, QMainWindow):
         self.selection_icon.setFixedSize(theme.ICON_MD, theme.ICON_MD)
         layout.addWidget(self.selection_icon)
 
-        self.selection_summary = QLabel()
+        # يُختصر عند الضيق ليبقى التحذير والزران كاملين
+        self.selection_summary = ElidedLabel()
         self.selection_summary.setObjectName("selectionSummary")
         layout.addWidget(self.selection_summary)
 
@@ -627,19 +673,17 @@ class FileSizeDuplicateFinder(ResultsViewMixin, OperationsMixin, QMainWindow):
         self.results_title_icon.setPixmap(
             icons.pixmap("layers", p.text_muted, theme.ICON_SM)
         )
-        self.selection_icon.setPixmap(
-            icons.pixmap("check-square", p.text_muted, theme.ICON_MD)
-        )
-        self._style_group_rows()
+        self.results_model.set_dark(self.dark_mode)
+        self._refresh_selection_summary()
         self._refresh_preview_visuals()
 
-    def _retarget_icon(self, action: QAction, name: str):
-        """تغيير أيقونة إجراء مسجّل (مثل تبديل القمر/الشمس)."""
+    def _retarget_icon(self, target, name: str):
+        """تغيير أيقونة عنصر مسجّل (القمر/الشمس، بحث/إيقاف)."""
         p = theme.palette(self.dark_mode)
-        for index, (target, _name, role, size) in enumerate(self._icon_targets):
-            if target is action:
+        for index, (candidate, _name, role, size) in enumerate(self._icon_targets):
+            if candidate is target:
                 self._icon_targets[index] = (target, name, role, size)
-                action.setIcon(
+                target.setIcon(
                     icons.icon(name, self._role_color(role), size, p.disabled_text)
                 )
                 return
@@ -665,7 +709,7 @@ class FileSizeDuplicateFinder(ResultsViewMixin, OperationsMixin, QMainWindow):
         color = colors.get(level, p.code_text)
         prefix_font = f"font-family: {theme.MONO_STACK};"
         self.log_text.insertHtml(
-            f'<span style="{prefix_font} color: {p.text_muted};">[{timestamp}]</span> '
+            f'<span style="{prefix_font} color: {p.code_muted};">[{timestamp}]</span> '
             f'<span style="{prefix_font} color: {color};">[{level}]</span> '
             f'<span style="color: {p.code_text};">{html.escape(message)}</span><br>'
         )
@@ -682,10 +726,10 @@ class FileSizeDuplicateFinder(ResultsViewMixin, OperationsMixin, QMainWindow):
         if not file_path:
             return
         try:
-            with open(file_path, "w", encoding="utf-8") as f:
+            with open(file_path, "w", encoding="utf-8", errors="backslashreplace") as f:
                 f.write(self.log_text.toPlainText())
         except OSError as e:
-            QMessageBox.critical(self, "تعذّر حفظ السجل", f"فشل حفظ السجل:\n{e}")
+            self._show_error("تعذّر حفظ السجل", f"فشل حفظ السجل:\n{e}")
             return
         self.log_message(f"تم حفظ السجل: {file_path}", "SUCCESS")
 
@@ -702,31 +746,22 @@ class FileSizeDuplicateFinder(ResultsViewMixin, OperationsMixin, QMainWindow):
         self.browse_btn.setEnabled(not busy)
         self.detect_mode_combo.setEnabled(not busy)
         self.threshold_spin.setEnabled(not busy)
+        self.min_size_spin.setEnabled(not busy)
         self.recursive_check.setEnabled(not busy)
         self.same_ext_check.setEnabled(not busy)
         self.progress_bar.setVisible(busy)
         if busy:
             self.search_btn.setText("إيقاف")
             apply_variant(self.search_btn, "danger", "cta")
-            self._retarget_button_icon(self.search_btn, "stop")
+            self._retarget_icon(self.search_btn, "stop")
         else:
             self.search_btn.setText("بدء البحث")
             apply_variant(self.search_btn, "primary", "cta")
-            self._retarget_button_icon(self.search_btn, "search")
+            self._retarget_icon(self.search_btn, "search")
             self.progress_label.setText("")
         self.search_btn.style().unpolish(self.search_btn)
         self.search_btn.style().polish(self.search_btn)
-        self._update_selection_state()
-
-    def _retarget_button_icon(self, button: QPushButton, name: str):
-        p = theme.palette(self.dark_mode)
-        for index, (target, _name, role, size) in enumerate(self._icon_targets):
-            if target is button:
-                self._icon_targets[index] = (target, name, role, size)
-                button.setIcon(
-                    icons.icon(name, self._role_color(role), size, p.disabled_text)
-                )
-                return
+        self._refresh_selection_summary()
 
     def on_progress(self, value: int, message: str):
         # الرسالة تُعرض في ملصق التقدّم فقط — لا تُكرَّر في شريط الحالة
@@ -756,6 +791,7 @@ class FileSizeDuplicateFinder(ResultsViewMixin, OperationsMixin, QMainWindow):
     # ── الإعدادات والإغلاق ───────────────────────────────────────────────
     def load_settings(self):
         self.threshold_spin.setValue(self.settings.value("threshold", 0.0, type=float))
+        self.min_size_spin.setValue(self.settings.value("min_size_kb", 0, type=int))
         self.same_ext_check.setChecked(self.settings.value("same_ext", False, type=bool))
         self.recursive_check.setChecked(
             self.settings.value("recursive", False, type=bool)
@@ -780,6 +816,7 @@ class FileSizeDuplicateFinder(ResultsViewMixin, OperationsMixin, QMainWindow):
 
     def save_settings(self):
         self.settings.setValue("threshold", self.threshold_spin.value())
+        self.settings.setValue("min_size_kb", self.min_size_spin.value())
         self.settings.setValue("same_ext", self.same_ext_check.isChecked())
         self.settings.setValue("recursive", self.recursive_check.isChecked())
         self.settings.setValue("detect_mode", self.detect_mode_combo.currentData())
@@ -801,6 +838,24 @@ class FileSizeDuplicateFinder(ResultsViewMixin, OperationsMixin, QMainWindow):
         event.accept()
 
 
+def acquire_instance_lock() -> tuple[bool, QLockFile | None]:
+    """(هل يُسمح بالتشغيل؟، القفل).
+
+    السجل يُحمَّل في الذاكرة ويُكتب كاملاً، فنسختان مفتوحتان معاً تمحو
+    إحداهما عمليات الأخرى. إن تعذّر إنشاء القفل لسبب آخر (صلاحيات، نظام
+    ملفات لا يدعمه) يعمل التطبيق بدونه.
+    """
+    try:
+        path = os.path.join(app_data_dir(), LOCK_FILE)
+    except OSError:
+        return True, None
+    lock = QLockFile(path)
+    lock.setStaleLockTime(0)       # قفل عملية ميتة يُكشف برقمها لا بعمره
+    if lock.tryLock(100):
+        return True, lock
+    return lock.error() != QLockFile.LockFailedError, None
+
+
 def main():
     if hasattr(Qt, "AA_EnableHighDpiScaling"):
         QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
@@ -818,9 +873,22 @@ def main():
         app.setFont(QFont("Segoe UI", 10))
     app.setLayoutDirection(Qt.RightToLeft)
 
+    allowed, lock = acquire_instance_lock()
+    if not allowed:
+        QMessageBox.warning(
+            None, APP_NAME,
+            "التطبيق مفتوح بالفعل في نافذة أخرى.\n"
+            "فتح نسختين معاً قد يُفقد سجل العمليات اللازم لإرجاع الملفات.",
+        )
+        sys.exit(1)
+
     window = FileSizeDuplicateFinder()
     window.show()
-    sys.exit(app.exec_())
+    window.show_startup_notices()
+    code = app.exec_()
+    if lock is not None:
+        lock.unlock()
+    sys.exit(code)
 
 
 if __name__ == "__main__":

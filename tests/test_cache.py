@@ -134,3 +134,45 @@ def test_default_location_is_app_data_dir(isolated_data_dir):
 
     with HashCache() as cache:
         assert cache.path == str(isolated_data_dir / CACHE_DB_FILE)
+
+
+def test_corrupt_database_is_recreated(tmp_path):
+    from finder.core.cache import CACHE_DB_FILE
+
+    (tmp_path / CACHE_DB_FILE).write_bytes(b"this is not a database" * 100)
+    with HashCache(str(tmp_path)) as cache:
+        cache.set("/x/a", 1.0, 1, "full", "v")
+        assert cache.count() == 1
+
+
+def test_pending_writes_do_not_hold_write_lock(tmp_path):
+    """كتابات لم تُثبَّت بعد لا تمنع نسخة أخرى من الكتابة."""
+    import sqlite3
+
+    with HashCache(str(tmp_path)) as cache:
+        cache.set("/x/a", 1.0, 1, "full", "v")
+        other = sqlite3.connect(cache.path, timeout=0)
+        other.execute("INSERT INTO hashes(path, mtime, size) VALUES ('/y', 1, 1)")
+        other.commit()
+        other.close()
+    with HashCache(str(tmp_path)) as cache:
+        assert cache.count() == 2
+
+
+def test_runtime_error_disables_cache_without_raising(tmp_path):
+    cache = HashCache(str(tmp_path))
+    cache._conn.execute("DROP TABLE hashes")
+    assert cache.get("/x/a", 1.0, 1, "full") is None
+    assert cache.error
+    cache.set("/x/a", 1.0, 1, "full", "v")
+    assert cache.prune_missing() == 0
+    cache.close()
+
+
+def test_undecodable_path_roundtrip(tmp_path):
+    path = "/x/\udcc7\udce1.txt"
+    with HashCache(str(tmp_path)) as cache:
+        cache.set(path, 1.0, 1, "full", "v")
+    with HashCache(str(tmp_path)) as cache:
+        assert cache.get(path, 1.0, 1, "full") == "v"
+        assert cache.prune_missing() == 1

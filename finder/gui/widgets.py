@@ -6,12 +6,20 @@
 
 from __future__ import annotations
 
-from PyQt5.QtCore import Qt, pyqtSignal
+import html
+
+from PyQt5.QtCore import QSize, Qt, pyqtSignal
+from PyQt5.QtGui import QPainter
 from PyQt5.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
 from . import icons, theme
+
+
+def safe_tooltip(text: str) -> str:
+    """تلميح يعرض النص حرفياً: Qt يفسّر اسم ملف فيه وسوم كأنه HTML."""
+    return f"<span>{html.escape(text)}</span>" if "<" in text else text
 
 
 def apply_variant(button: QPushButton, variant: str = "", size: str = "") -> QPushButton:
@@ -25,6 +33,47 @@ def apply_variant(button: QPushButton, variant: str = "", size: str = "") -> QPu
     if size:
         button.setProperty("size", size)
     return button
+
+
+class ElidedLabel(QLabel):
+    """نص من سطر واحد يُختصر بـ «…» عند الضيق بدل أن يفرض عرضاً على النافذة.
+
+    ``text()`` يبقى كاملاً لقارئات الشاشة، والنص الكامل في التلميح.
+    """
+
+    MIN_CHARS = 6
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(parent)
+        self.setTextFormat(Qt.PlainText)
+        self.setText(text)
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self.setToolTip(safe_tooltip(text))
+
+    def minimumSizeHint(self) -> QSize:
+        full = super().minimumSizeHint()
+        floor = self.fontMetrics().averageCharWidth() * self.MIN_CHARS
+        return QSize(min(full.width(), floor), full.height())
+
+    def shown_text(self) -> str:
+        """ما يُرسم فعلاً بالعرض الحالي."""
+        return self.fontMetrics().elidedText(
+            self.text(), Qt.ElideRight, self.contentsRect().width()
+        )
+
+    def paintEvent(self, event) -> None:
+        rect = self.contentsRect()
+        shown = self.shown_text()
+        if shown == self.text():
+            super().paintEvent(event)
+            return
+        painter = QPainter(self)
+        self.style().drawItemText(
+            painter, rect, int(self.alignment()), self.palette(),
+            self.isEnabled(), shown, self.foregroundRole(),
+        )
 
 
 class Card(QFrame):
@@ -86,7 +135,7 @@ class StatChip(QFrame):
         text_col.setSpacing(0)
         self._value = QLabel("—")
         self._value.setObjectName("statValue")
-        self._label = QLabel(label)
+        self._label = ElidedLabel(label)
         self._label.setObjectName("statLabel")
         text_col.addWidget(self._value)
         text_col.addWidget(self._label)
@@ -94,6 +143,9 @@ class StatChip(QFrame):
 
     def set_value(self, value: str) -> None:
         self._value.setText(value)
+
+    def set_label(self, label: str) -> None:
+        self._label.setText(label)
 
     def retheme(self, dark: bool, accent: str = "") -> None:
         p = theme.palette(dark)
@@ -166,14 +218,16 @@ class FieldRow(QWidget):
         self._label = QLabel(label)
         self._label.setObjectName("fieldLabel")
         self._label.setMinimumWidth(74)
-        self._label.setAlignment(Qt.AlignRight | Qt.AlignTop)
+        # AlignAbsolute: بدونها يعكس Qt اليمين إلى يسار في واجهة RTL
+        self._label.setAlignment(Qt.AlignRight | Qt.AlignAbsolute | Qt.AlignTop)
         layout.addWidget(self._label, 0)
         self._value = QLabel("—")
         self._value.setObjectName("fieldValue")
+        self._value.setTextFormat(Qt.PlainText)      # اسم ملف، لا HTML
         self._value.setWordWrap(True)
         self._value.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self._value, 1)
 
     def set_value(self, value: str, tooltip: str = "") -> None:
         self._value.setText(value or "—")
-        self._value.setToolTip(tooltip or value)
+        self._value.setToolTip(safe_tooltip(tooltip or value))

@@ -5,6 +5,9 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     strategy:
@@ -28,3 +31,37 @@ jobs:
         with:
           name: FileSizeDuplicateFinder-${{ runner.os }}
           path: dist/
+
+  release:
+    # النشر عند دفع وسم فقط؛ التشغيل اليدوي يبني للتجربة ولا ينشر
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # لازمة لإنشاء الإصدار، ولهذه المهمة وحدها
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Tag must match the package version
+        run: |
+          version="$(python3 -c 'import finder; print(finder.__version__)')"
+          test "$TAG" = "v$version" || {
+            echo "::error::Tag $TAG does not match version $version"; exit 1; }
+      - name: Download build artifacts
+        run: gh run download "$GITHUB_RUN_ID" --dir artifacts
+      - name: Package per platform
+        # tar يحفظ صلاحية التنفيذ التي يُسقطها رفع الـ artifact
+        run: |
+          app=FileSizeDuplicateFinder
+          mkdir release
+          cp "artifacts/$app-Windows/$app.exe" "release/$app-$TAG-windows.exe"
+          for os in Linux macOS; do
+            chmod +x "artifacts/$app-$os/$app"
+            tar -czf "release/$app-$TAG-${os,,}.tar.gz" -C "artifacts/$app-$os" "$app"
+          done
+          (cd release && sha256sum -- * > SHA256SUMS.txt)
+      - name: Publish release
+        run: gh release create "$TAG" release/* --verify-tag --title "$TAG" --generate-notes

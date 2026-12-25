@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections.abc import Callable
 
 from .cache import HashCache
-from .cancel import CancelToken, OperationCancelled
+from .cancel import CancelToken
 from .fileinfo import FileInfo
 
 PARTIAL_HASH_CHUNK = 64 * 1024      # 64KB من بداية ونهاية الملف
@@ -25,6 +25,11 @@ MODE_PARTIAL = "partial"
 MODE_FULL = "full"
 
 ProgressFn = Callable[[int, int, str], None]  # (done, total, label)
+SkipFn = Callable[[str], None]                # مسار ملف تعذّرت قراءته
+
+# أقصى عدد لتحديثات التقدّم في المرحلة الواحدة: إشارة لكل ملف تُغرق خيط
+# الواجهة حين تكون كل البصمات في الكاش
+_MAX_PROGRESS_UPDATES = 500
 
 
 def compute_partial_hash(
@@ -118,32 +123,38 @@ def _parallel_hash(
     progress: ProgressFn | None,
     label: str,
     max_workers: int | None,
+    on_skip: SkipFn | None = None,
 ) -> dict[tuple[int, str], list[FileInfo]]:
-    """تجزئة (group_idx, file) بالتوازي وإرجاع دلاء {(group_idx, hash): files}."""
+    """تجزئة (group_idx, file) بالتوازي وإرجاع دلاء {(group_idx, hash): files}.
+
+    أي خروج مبكر (إلغاء، Ctrl+C، خطأ غير متوقع) يوقف الخيوط ويُسقط المهام
+    المنتظرة؛ بدونه ينتظر `ThreadPoolExecutor` اكتمال التجزئة كلها.
+    """
     buckets: dict[tuple[int, str], list[FileInfo]] = {}
     total = len(items)
     done = 0
+    step = max(1, total // _MAX_PROGRESS_UPDATES)
+    stop = CancelToken(parent=cancel)
     with ThreadPoolExecutor(max_workers=max_workers or _default_workers()) as ex:
         futures = {
-            ex.submit(_hash_with_cache, f, kind, cache, cancel): (gi, f)
+            ex.submit(_hash_with_cache, f, kind, cache, stop): (gi, f)
             for gi, f in items
         }
         try:
             for fut in as_completed(futures):
-                if cancel is not None and cancel.cancelled:
-                    ex.shutdown(wait=False, cancel_futures=True)
-                    raise OperationCancelled()
+                stop.raise_if_cancelled()
                 gi, f = futures[fut]
-                try:
-                    value = fut.result()
-                except OperationCancelled:
-                    continue
+                value = fut.result()
                 done += 1
-                if progress is not None:
+                if progress is not None and (done % step == 0 or done == total):
                     progress(done, total, label)
                 if value is not None:
                     buckets.setdefault((gi, value), []).append(f)
-        except OperationCancelled:
+                elif on_skip is not None:
+                    on_skip(f.path)
+        except BaseException:
+            stop.cancel()
+            ex.shutdown(wait=False, cancel_futures=True)
             raise
     return buckets
 
@@ -155,19 +166,21 @@ def refine_groups_by_hash(
     cancel: CancelToken | None = None,
     progress: ProgressFn | None = None,
     max_workers: int | None = None,
+    on_skip: SkipFn | None = None,
 ) -> list[list[FileInfo]]:
     """تنقية مجموعات الحجم إلى مجموعات تطابق فعلي.
 
     المرحلة 1: partial hash (متوازٍ) يقسّم كل مجموعة إلى دلاء.
     المرحلة 2 (وضع full): SHA-256 كامل (متوازٍ) على الدلاء المرشحة فقط.
     عند الإلغاء تُرمى OperationCancelled بعد إيقاف التجمّع.
+    on_skip: تُستدعى بمسار كل ملف تعذّرت قراءته (فلا يدخل أي مجموعة).
     """
     all_files = [(gi, f) for gi, grp in enumerate(groups) for f in grp]
     if not all_files:
         return []
 
     partial_buckets = _parallel_hash(
-        all_files, "partial", cache, cancel, progress, "Partial hash", max_workers
+        all_files, "partial", cache, cancel, progress, "Partial hash", max_workers, on_skip
     )
 
     refined: list[list[FileInfo]] = []
@@ -187,7 +200,7 @@ def refine_groups_by_hash(
         return refined
 
     full_buckets = _parallel_hash(
-        full_candidates, "full", cache, cancel, progress, "SHA-256", max_workers
+        full_candidates, "full", cache, cancel, progress, "SHA-256", max_workers, on_skip
     )
     for bucket in full_buckets.values():
         if len(bucket) > 1:

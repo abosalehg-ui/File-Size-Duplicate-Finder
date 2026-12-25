@@ -41,11 +41,19 @@ def scan_folder(
     exclude_dirs: frozenset = DEFAULT_EXCLUDE_DIRS,
     cancel: CancelToken | None = None,
     progress: Callable[[int], None] | None = None,
+    on_skip: Callable[[str], None] | None = None,
 ) -> list[FileInfo]:
     """جمع معلومات الملفات. `progress(count)` يُستدعى دورياً بعدد الملفات المكتشفة.
 
     الروابط الرمزية لا تُتبع (لا للمجلدات ولا للملفات) لمنع الحلقات والعدّ المزدوج.
+
+    on_skip: تُستدعى بمسار كل مجلد أو ملف تعذّرت قراءته، حتى لا يبدو مجلد
+    لم يُفحص كأنه خالٍ من التكرار.
     """
+    def skip(path: str) -> None:
+        if on_skip is not None:
+            on_skip(path)
+
     files: list[FileInfo] = []
     count = 0
     stack = [folder]
@@ -66,15 +74,18 @@ def scan_folder(
                         if not entry.is_file(follow_symlinks=False):
                             continue
                     except OSError:
+                        skip(entry.path)
                         continue
                     info = _entry_info(entry)
                     if info is None:
+                        skip(entry.path)
                         continue
                     files.append(info)
                     count += 1
                     if progress is not None and count % _PROGRESS_EVERY == 0:
                         progress(count)
         except OSError:
+            skip(current)
             continue
     if progress is not None:
         progress(count)

@@ -1,5 +1,6 @@
 # الأفضل: pip install -e ".[dev,gui]"
-PyQt5>=5.15
+# <5.15.12: ذلك الإصدار ينهار (segfault) عند إنشاء QApplication على Linux
+PyQt5>=5.15,<5.15.12
 send2trash>=1.8
 
 # تطوير

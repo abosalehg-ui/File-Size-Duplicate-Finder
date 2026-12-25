@@ -26,6 +26,14 @@ def test_count_files_uses_arabic_number_forms():
     assert count_files(11) == f"11{RLM} ملفاً"
 
 
+def test_count_files_above_hundred():
+    """التمييز يتبع آخر خانتين: 103 ملفات، 111 ملفاً، 100/200 ملف."""
+    assert count_files(100) == f"100{RLM} ملف"
+    assert count_files(103) == f"103{RLM} ملفات"
+    assert count_files(111) == f"111{RLM} ملفاً"
+    assert count_files(200) == f"200{RLM} ملف"
+
+
 def test_count_groups_uses_arabic_number_forms():
     assert count_groups(0) == "لا مجموعات"
     assert count_groups(1) == "مجموعة واحدة"

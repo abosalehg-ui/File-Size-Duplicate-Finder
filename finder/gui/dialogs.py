@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import html
+
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QIcon
 from PyQt5.QtWidgets import (
@@ -15,7 +17,7 @@ from ..core.fileinfo import FileInfo
 from ..core.formats import format_bytes
 from ..ops.history import STATUS_INTERRUPTED, STATUS_PARTIAL
 from . import icons, textfmt, theme
-from .widgets import apply_variant
+from .widgets import apply_variant, safe_tooltip
 
 # عتبات تنبيه العمليات الكبيرة
 LARGE_OP_FILE_COUNT = 100
@@ -71,9 +73,9 @@ class _BaseDialog(QDialog):
         row.addLayout(text_col, 1)
         return widget
 
-    def notice(self, html: str, kind: str = "warning") -> QLabel:
+    def notice(self, text: str, kind: str = "warning") -> QLabel:
         """ملصق تنبيه ملوّن دلالياً — الألوان من الثيم لا مكتوبة يدوياً."""
-        label = QLabel(html)
+        label = QLabel(text)
         label.setWordWrap(True)
         label.setObjectName(
             {"warning": "warningBox", "danger": "dangerBox", "info": "infoBox"}[kind]
@@ -158,9 +160,9 @@ class HistoryDialog(_BaseDialog):
             return
         remaining = len(batch.get("operations", []))
         rows = [
-            ("التاريخ", textfmt.ltr(batch["timestamp"])),
-            ("المجلد المصدر", textfmt.ltr(batch["source_folder"])),
-            ("مجلد الوجهة", textfmt.ltr(batch["dest_folder"])),
+            ("التاريخ", textfmt.ltr(html.escape(batch["timestamp"]))),
+            ("المجلد المصدر", textfmt.ltr(html.escape(batch["source_folder"]))),
+            ("مجلد الوجهة", textfmt.ltr(html.escape(batch["dest_folder"]))),
             (
                 "عدد الملفات",
                 textfmt.count_files(batch.get("total_files", 0))
@@ -168,7 +170,7 @@ class HistoryDialog(_BaseDialog):
                    if batch.get("status") == STATUS_PARTIAL else ""),
             ),
             ("الحجم الكلي", textfmt.ltr(format_bytes(batch.get("total_size", 0)))),
-            ("معرف العملية", textfmt.ltr(batch["operation_id"])),
+            ("معرف العملية", textfmt.ltr(html.escape(batch["operation_id"]))),
         ]
         self.details.setText(
             "<table cellspacing='4'>"
@@ -282,7 +284,7 @@ class DryRunDialog(_BaseDialog):
                     textfmt.ltr(f.ext) or "بدون",
                     textfmt.ltr(f.path),
                 ])
-                child.setToolTip(3, f.path)
+                child.setToolTip(3, safe_tooltip(f.path))
                 grp_item.addChild(child)
             tree.addTopLevelItem(grp_item)
             grp_item.setExpanded(True)
@@ -407,14 +409,17 @@ class GuideDialog(_BaseDialog):
             </tr>
           </table>
           <p style="color:{muted};">«حد التقارب» هو الفرق المسموح بين الأحجام؛
-             اتركه على 0 (تطابق دقيق) مع أوضاع البصمة.</p>
+             اتركه على 0 (تطابق دقيق) مع أوضاع البصمة. و«أصغر حجم» يستبعد الملفات
+             الصغيرة، والفارغة مستبعدة دائماً.</p>
 
           <h3 style="color:{accent}; margin-bottom:4px;">شبكة الأمان</h3>
           <ul style="margin-top:0; color:{muted};">
             <li>معاينة إجبارية تعرض كل ملف قبل التنفيذ.</li>
             <li>إذا حُددت كل ملفات مجموعة، يلزم إقرار صريح — كي لا تفقد كل النسخ.</li>
-            <li>العمليات تُسجَّل قبل تنفيذها، فيمكن إرجاعها لاحقاً من «سجل العمليات».</li>
-            <li>الحذف يذهب إلى سلة محذوفات النظام، لا حذفاً نهائياً.</li>
+            <li>قبل نقل أي ملف أو حذفه يُتأكد أنه لم يتغيّر منذ البحث وأن نسخة منه
+                باقية، وإلا تُخطّي وذُكر السبب.</li>
+            <li>عمليات العزل تُسجَّل قبل تنفيذها، فيمكن إرجاعها من «سجل العمليات».</li>
+            <li>الحذف يذهب إلى سلة محذوفات النظام، والاسترداد منها لا من التطبيق.</li>
             <li>الفلترة تعني ما تراه فقط: العمليات لا تمس أي صف مخفي.</li>
           </ul>
 
@@ -434,6 +439,7 @@ class GuideDialog(_BaseDialog):
                 <td></td><td><b>Ctrl+H</b></td><td>سجل العمليات</td></tr>
             <tr><td><b>Ctrl+T</b></td><td>تبديل الثيم</td>
                 <td></td><td><b>Ctrl+L</b></td><td>سجل النشاط</td></tr>
+            <tr><td><b>Space</b></td><td>تحديد الصف الحالي أو إلغاؤه</td></tr>
           </table>
         </div>
         """

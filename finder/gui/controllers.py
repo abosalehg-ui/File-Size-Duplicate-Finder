@@ -14,16 +14,21 @@ import sqlite3
 import uuid
 from datetime import datetime
 
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication, QFileDialog, QMessageBox
 
-from ..core import DEFAULT_EXCLUDE_DIRS, HashCache, format_bytes, group_by_size, scan_folder
-from ..core.hashing import MODE_FULL, MODE_PARTIAL, MODE_SIZE, refine_groups_by_hash
+from ..core import HashCache, SearchOptions, SearchResult, find_duplicates, format_bytes
+from ..core.hashing import MODE_PARTIAL, MODE_SIZE
 from ..core.reports import write_report
 from ..ops.operations import (
-    OUTPUT_DIR_NAME, TRASH_AVAILABLE, move_groups, restore_batch, trash_groups,
+    TRASH_AVAILABLE, move_groups, operation_folder, restore_batch, trash_groups,
 )
+from . import textfmt
 from .dialogs import DryRunDialog, HistoryDialog
 from .workers import Worker
+
+# أقصى عدد مسارات تُكتب في سجل النشاط: ما زاد يُذكر عدده فقط
+MAX_LOGGED_PATHS = 50
 
 
 def _pct_progress(progress, label: str):
@@ -35,6 +40,29 @@ def _pct_progress(progress, label: str):
 
 class OperationsMixin:
     """تشغيل العمليات الطويلة وربط نتائجها بالواجهة — يُخلط مع QMainWindow."""
+
+    # ── الرسائل ──────────────────────────────────────────────────────────
+    def _show_message(self, icon, title: str, text: str, details: str = "") -> None:
+        """رسالة نصها حرفي: قد يحوي أسماء ملفات، و Qt يفسّر وسومها كأنها HTML."""
+        box = QMessageBox(icon, title, "", QMessageBox.Ok, self)
+        box.setTextFormat(Qt.PlainText)
+        box.setText(text)
+        if details:
+            box.setDetailedText(details)
+        box.exec_()
+
+    def _show_error(self, title: str, text: str) -> None:
+        self._show_message(QMessageBox.Critical, title, text)
+
+    def _show_result(self, title: str, text: str, problems: list[str]) -> None:
+        """نتيجة عملية. `problems`: ما لم يُنفَّذ وسببه — وجودها يجعل الرسالة
+        تحذيراً بدل نجاح."""
+        self._show_message(
+            QMessageBox.Warning if problems else QMessageBox.Information,
+            title, text, "\n".join(problems),
+        )
+        for line in problems[:MAX_LOGGED_PATHS]:
+            self.log_message(line, "WARNING")
 
     # ── إدارة الخيوط ─────────────────────────────────────────────────────
     def _spawn(self, job, on_done, on_error=None, on_cancelled=None) -> Worker:
@@ -66,7 +94,7 @@ class OperationsMixin:
             self.start_search()
 
     def _on_generic_error(self, error: str):
-        QMessageBox.critical(self, "خطأ", f"حدث خطأ أثناء العملية:\n{error}")
+        self._show_error("خطأ", f"حدث خطأ أثناء العملية:\n{error}")
         self.log_message(f"خطأ: {error}", "ERROR")
         self._set_busy(False)
 
@@ -77,23 +105,23 @@ class OperationsMixin:
 
     # ── البحث ────────────────────────────────────────────────────────────
     def _content_warning(self) -> str:
-        """رسالة تحذير إن كان وضع الكشف الحالي لا يضمن تطابق المحتوى.
+        """رسالة تحذير إن كان وضع كشف النتائج المعروضة لا يضمن تطابق المحتوى.
 
         - وضع الحجم: يقارن الأحجام فقط.
         - وضع partial: توقيع من بداية ونهاية الملف — قد يعطي تطابقاً كاذباً
           لملفات كبيرة لا تختلف إلا في وسطها. الضمان الكامل في وضع SHA-256.
         فارغة ("") في وضع full لأنه مطابقة مؤكدة.
         """
-        mode = self.detect_mode_combo.currentData() or MODE_SIZE
+        mode = self._scan_mode
         if mode == MODE_SIZE:
             return (
-                "<b>وضع الكشف الحالي يقارن الأحجام فقط</b> — تقارب الحجم لا يعني "
-                "تطابق المحتوى. للتأكد من التكرار الفعلي استخدم بصمة جزئية أو SHA-256."
+                "<b>هذه النتائج مبنية على مقارنة الأحجام فقط</b> — تقارب الحجم لا يعني "
+                "تطابق المحتوى. للتأكد من التكرار الفعلي أعد البحث بالبصمة الجزئية أو SHA-256."
             )
         if mode == MODE_PARTIAL:
             return (
                 "<b>البصمة الجزئية تقارن بداية الملف ونهايته فقط</b> — قد تظهر ملفات "
-                "كبيرة تختلف في وسطها كأنها متطابقة. للتأكد التام استخدم SHA-256."
+                "كبيرة تختلف في وسطها كأنها متطابقة. للتأكد التام أعد البحث بوضع SHA-256."
             )
         return ""
 
@@ -110,72 +138,64 @@ class OperationsMixin:
             return
 
         self.settings.setValue("last_folder", folder)
+        options = SearchOptions(
+            folder=folder,
+            recursive=self.recursive_check.isChecked(),
+            mode=self.detect_mode_combo.currentData() or MODE_SIZE,
+            threshold_bytes=int(self.threshold_spin.value() * 1024 * 1024),
+            same_ext_only=self.same_ext_check.isChecked(),
+            min_size_bytes=max(1, self.min_size_spin.value() * 1024),
+        )
         self._scan_root = folder
-        self.results_tree.clear()
+        self._scan_mode = options.mode
         self.similar_groups = []
-        self._clear_preview()
+        self.display_results([])
         self._reset_stats()
+        self.scan_notice.setVisible(False)
         self.progress_bar.setValue(0)
         self._set_busy(True)
         self._show_placeholder("searching")
         self.log_message("بدء البحث عن الملفات المتقاربة…")
 
-        threshold_bytes = int(self.threshold_spin.value() * 1024 * 1024)
-        same_ext = self.same_ext_check.isChecked()
-        recursive = self.recursive_check.isChecked()
-        mode = self.detect_mode_combo.currentData() or MODE_SIZE
-
         def job(progress, cancel):
-            def scan_progress(n):
-                progress(min(45, 5 + n // 500), f"جاري فحص الملفات… ({n} ملف)")
-
-            files = scan_folder(
-                folder, recursive=recursive, exclude_dirs=DEFAULT_EXCLUDE_DIRS,
-                cancel=cancel, progress=scan_progress,
-            )
-            # المسح والتجميع يرجعان نتيجة جزئية عند الإلغاء؛ عرضها كنتيجة
-            # مكتملة مضلِّل، فيُرمى الإلغاء صراحة
-            cancel.raise_if_cancelled()
-            progress(48, f"تحليل {len(files)} ملف بخوارزمية النافذة المنزلقة…")
-            groups = group_by_size(
-                files, threshold_bytes=threshold_bytes,
-                same_ext_only=same_ext, cancel=cancel,
-            )
-            cancel.raise_if_cancelled()
-            if mode in (MODE_PARTIAL, MODE_FULL) and groups:
-                with HashCache() as cache:
-                    def hash_progress(done, total, label):
-                        if mode == MODE_FULL and label == "Partial hash":
-                            pct = 50 + done * 25 // max(total, 1)
-                        elif label == "Partial hash":
-                            pct = 50 + done * 50 // max(total, 1)
-                        else:
-                            pct = 75 + done * 25 // max(total, 1)
-                        progress(pct, f"حساب {label}… ({done}/{total})")
-
-                    groups = refine_groups_by_hash(
-                        groups, use_full=(mode == MODE_FULL), cache=cache,
-                        cancel=cancel, progress=hash_progress,
-                    )
-                    cache.prune_missing(limit=5000)
-            return groups
+            return find_duplicates(options, cancel=cancel, progress=progress)
 
         self._spawn(job, self.on_search_finished,
                     on_cancelled=self.on_search_cancelled)
 
-    def on_search_finished(self, groups: list):
+    def on_search_finished(self, result: SearchResult):
+        groups = result.groups
         self.similar_groups = groups
+        self._show_scan_notice(result)
         self.display_results(groups)
         self._set_busy(False)
         self.progress_bar.setValue(100)
-        self.status_bar.showMessage(
-            f"اكتمل البحث — {len(groups)} مجموعة" if groups
-            else "اكتمل البحث — لا مجموعات مطابقة", 6000
+        summary = (
+            f"فُحصت {textfmt.count_files(result.scanned_files)}، والنتيجة: "
+            f"{textfmt.count_groups(len(groups))}"
         )
+        self.status_bar.showMessage(f"اكتمل البحث — {summary}", 6000)
         QApplication.beep()
-        self.log_message(
-            f"اكتمل البحث — تم العثور على {len(groups)} مجموعة", "SUCCESS"
-        )
+        self.log_message(f"اكتمل البحث — {summary}", "SUCCESS")
+
+    def _show_scan_notice(self, result: SearchResult) -> None:
+        """إظهار ما لم يُفحص، حتى لا يُفهم غيابه من النتائج أنه غير مكرر."""
+        notes = []
+        if result.skipped:
+            notes.append(
+                f"تعذّرت قراءة {textfmt.count_paths(len(result.skipped))} فلم تُفحص — "
+                "التفاصيل في سجل النشاط (Ctrl+L)."
+            )
+            for path in result.skipped[:MAX_LOGGED_PATHS]:
+                self.log_message(f"تعذّرت القراءة: {path}", "WARNING")
+            extra = len(result.skipped) - MAX_LOGGED_PATHS
+            if extra > 0:
+                self.log_message(f"… و{textfmt.count_paths(extra)} غيرها", "WARNING")
+        if result.cache_error:
+            notes.append("تعذّر استخدام كاش البصمات فاكتمل البحث بدونه (أبطأ).")
+            self.log_message(f"خطأ في الكاش: {result.cache_error}", "WARNING")
+        self.scan_notice.setText("\n".join(notes))
+        self.scan_notice.setVisible(bool(notes))
 
     def on_search_cancelled(self):
         self._set_busy(False)
@@ -185,7 +205,7 @@ class OperationsMixin:
 
     # ── العزل في مجلد ────────────────────────────────────────────────────
     def move_files(self):
-        selected, fully_selected = self.get_selected()
+        selected, keepers, fully_selected = self.get_selected()
         if not selected:
             return
 
@@ -204,17 +224,17 @@ class OperationsMixin:
         folder = self._scan_root or self.folder_input.text()
         total_files = sum(len(g) for g in selected)
         operation_id = uuid.uuid4().hex[:12]
+        output_folder = operation_folder(folder, operation_id)
 
         # سجل النوايا: تُكتب الدفعة قبل بدء النقل حتى لا تضيع لو انقطع التطبيق.
         # إن تعذّرت كتابتها (قرص ممتلئ، صلاحيات) لا يبدأ النقل أصلاً.
         try:
             self.history_store.begin_intent(
-                operation_id, folder,
-                os.path.join(folder, OUTPUT_DIR_NAME), total_files,
+                operation_id, folder, output_folder, total_files,
             )
         except OSError as e:
-            QMessageBox.critical(
-                self, "تعذّر بدء العملية",
+            self._show_error(
+                "تعذّر بدء العملية",
                 "لم يُنقل أي ملف: تعذّر حفظ سجل العملية، وبدونه لا يمكن "
                 f"إرجاع الملفات لاحقاً.\n\n{e}",
             )
@@ -222,7 +242,7 @@ class OperationsMixin:
             return
 
         self._set_busy(True)
-        self.log_message(f"بدء عملية النقل — {total_files} ملف…")
+        self.log_message(f"بدء عملية النقل — {textfmt.count_files(total_files)}…")
         history = self.history_store
 
         def job(progress, cancel):
@@ -232,6 +252,7 @@ class OperationsMixin:
                 cancel=cancel,
                 # كل ملف يُسجَّل في يومية الدفعة قبل نقله
                 journal=lambda op: history.append_journal(operation_id, op),
+                keepers=keepers, output_folder=output_folder,
             )
 
         self._spawn(
@@ -247,29 +268,32 @@ class OperationsMixin:
             # اليومية باقية على القرص فتُستعاد الدفعة عند التشغيل التالي
             self.log_message(f"تعذّر حفظ سجل العملية (ستُستعاد لاحقاً): {e}", "ERROR")
 
+        problems = list(result["error_files"])
+        done = f"نُقل {textfmt.count_files(moved)}" if moved else "لم يُنقل أي ملف"
         if result.get("journal_error"):
-            title = "توقّف النقل"
-            message = (
-                f"توقّف النقل بعد {moved} ملف لتعذّر تسجيل العملية على القرص:\n"
-                f"{result['journal_error']}\n\nالملفات المنقولة قابلة للإرجاع من سجل العمليات."
-            )
-            level = "ERROR"
+            title, level = "توقّف النقل", "ERROR"
+            message = f"{done} قبل أن يتعذّر تسجيل العملية على القرص."
+            problems.insert(0, f"خطأ التسجيل: {result['journal_error']}")
         elif result.get("cancelled"):
-            title = "أُوقفت العملية"
-            message = (
-                f"أُوقف النقل بعد {moved} ملف.\n"
-                "ما نُقل مسجّل في سجل العمليات ويمكن إرجاعه."
-            )
-            level = "WARNING"
+            title, level = "أُوقفت العملية", "WARNING"
+            message = f"{done} قبل الإيقاف."
         else:
-            title = "نتيجة العملية"
-            message = f"تم نقل {moved} ملف بنجاح إلى:\n{result['dest_folder']}"
-            level = "SUCCESS"
+            title = "اكتمل النقل" if not problems else "اكتمل النقل مع ملاحظات"
+            level = "SUCCESS" if not problems else "WARNING"
+            message = f"{done}."
+        if moved:
+            message += (
+                f"\n\nالمجلد:\n{result['dest_folder']}"
+                "\n\nيمكن إرجاعها من «سجل العمليات والإرجاع»."
+            )
         if result["error_files"]:
-            message += f"\n\nتعذر نقل {len(result['error_files'])} ملف"
-        QMessageBox.information(self, title, message)
+            message += (
+                f"\n\nلم يُنقل {textfmt.count_files(len(result['error_files']))} — "
+                "السبب في التفاصيل."
+            )
+        self.log_message(f"{title} — {done}", level)
+        self._show_result(title, message, problems)
         QApplication.beep()
-        self.log_message(f"{title} — {moved} ملف", level)
         # تحديث النتائج محلياً بدل إعادة البحث الكامل
         self._remove_paths_from_results(
             {op["source"] for op in result["operations"]}
@@ -282,6 +306,11 @@ class OperationsMixin:
             self.history_store.mark_failed(operation_id)
         except OSError as e:
             self.log_message(f"تعذّر تحديث سجل العملية: {e}", "ERROR")
+        batch = self.history_store.find(operation_id) or {}
+        self._remove_paths_from_results({
+            op["source"] for op in batch.get("operations", [])
+            if not os.path.exists(op["source"])
+        })
         self._on_generic_error(
             f"{error}\n\nالملفات التي نُقلت قبل الخطأ مسجّلة في سجل العمليات."
         )
@@ -289,12 +318,12 @@ class OperationsMixin:
     # ── سلة المحذوفات ────────────────────────────────────────────────────
     def move_to_trash(self):
         if not TRASH_AVAILABLE:
-            QMessageBox.critical(
-                self, "غير متوفر",
+            self._show_error(
+                "غير متوفر",
                 "مكتبة send2trash غير مثبتة.\nنفّذ: pip install send2trash",
             )
             return
-        selected, fully_selected = self.get_selected()
+        selected, keepers, fully_selected = self.get_selected()
         if not selected:
             return
 
@@ -313,32 +342,42 @@ class OperationsMixin:
 
         total_files = sum(len(g) for g in selected)
         self._set_busy(True)
-        self.log_message(f"بدء إرسال {total_files} ملف إلى سلة المحذوفات…")
+        self.log_message(f"بدء الإرسال إلى السلة — {textfmt.count_files(total_files)}…")
 
         def job(progress, cancel):
             return trash_groups(
                 selected,
                 progress=_pct_progress(progress, "إرسال إلى السلة"),
-                cancel=cancel,
+                cancel=cancel, keepers=keepers,
             )
 
         self._spawn(job, self.on_trash_finished)
 
     def on_trash_finished(self, result: dict):
         count = result["trashed_count"]
-        self.log_message(
-            f"تم إرسال {count} ملف إلى السلة "
-            f"(حجم إجمالي: {format_bytes(result['total_size'])})",
-            "WARNING" if result.get("cancelled") else "SUCCESS",
+        failed = result["failed"]
+        done = (
+            f"أُرسل إلى السلة {textfmt.count_files(count)} "
+            f"({textfmt.ltr(format_bytes(result['total_size']))})"
+            if count else "لم يُرسل أي ملف إلى السلة"
         )
-        if result["failed"]:
-            self.log_message(f"فشل في {len(result['failed'])} ملف", "WARNING")
-        prefix = "أُوقفت العملية — " if result.get("cancelled") else ""
-        QMessageBox.information(
-            self, "أُوقفت العملية" if result.get("cancelled") else "اكتملت العملية",
-            f"{prefix}تم إرسال {count} ملف إلى سلة المحذوفات.\n"
-            f"يمكنك استرداد الملفات من سلة محذوفات النظام.",
-        )
+        if result.get("cancelled"):
+            title = "أُوقفت العملية"
+        elif not count:
+            title = "لم يُحذف شيء"
+        else:
+            title = "اكتملت العملية" if not failed else "اكتملت العملية مع ملاحظات"
+        message = f"{done}."
+        if count:
+            message += "\n\nالاسترداد من سلة محذوفات النظام، لا من هذا التطبيق."
+        if failed:
+            message += (
+                f"\n\nبقي في مكانه {textfmt.count_files(len(failed))} — "
+                "السبب في التفاصيل."
+            )
+        warn = failed or result.get("cancelled")
+        self.log_message(f"{title} — {done}", "WARNING" if warn else "SUCCESS")
+        self._show_result(title, message, failed)
         self._remove_paths_from_results(set(result["trashed_paths"]))
         self._set_busy(False)
 
@@ -360,13 +399,13 @@ class OperationsMixin:
         count = len(batch.get("operations", []))
         reply = QMessageBox.question(
             self, "تأكيد الإرجاع",
-            f"هل تريد إرجاع {count} ملف إلى مواقعها الأصلية؟",
+            f"هل تريد إرجاع {textfmt.count_files(count)} إلى الموقع الأصلي؟",
             QMessageBox.Yes | QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
             return
         self._set_busy(True)
-        self.log_message(f"بدء إرجاع الملفات — {count} ملف…")
+        self.log_message(f"بدء إرجاع الملفات — {textfmt.count_files(count)}…")
 
         def job(progress, cancel):
             return restore_batch(
@@ -384,21 +423,31 @@ class OperationsMixin:
             )
         except OSError as e:
             self.log_message(f"تعذّر حفظ نتيجة الإرجاع في السجل: {e}", "ERROR")
-        message = f"تم إرجاع {result['restored_count']} ملف بنجاح"
+        count = result["restored_count"]
+        done = f"أُرجع {textfmt.count_files(count)}" if count else "لم يُرجَع أي ملف"
+        message = f"{done}."
+        problems = [f"لم يُرجَع: {name}" for name in result["error_files"]]
         if result.get("already_in_place"):
             message += (
-                f"\n{result['already_in_place']} ملف كان في مكانه الأصلي أصلاً"
+                f"\n{textfmt.count_files(result['already_in_place'])} "
+                "في الموقع الأصلي من قبل."
             )
-        if result.get("cancelled"):
-            message = "أُوقف الإرجاع — " + message
+        if result["renamed"]:
+            message += (
+                f"\n\nأُرجع {textfmt.count_files(len(result['renamed']))} باسم مختلف "
+                "لأن في الموقع الأصلي ملفاً بالاسم نفسه — الأسماء في التفاصيل."
+            )
+            problems += [f"باسم مختلف: {pair}" for pair in result["renamed"]]
         if result["failed_ops"]:
             message += (
-                f"\n\nلم يُرجَع {len(result['failed_ops'])} ملف — "
-                f"تبقى العملية في السجل لإعادة المحاولة على المتبقي"
+                f"\n\nلم يُرجَع {textfmt.count_files(len(result['failed_ops']))} — "
+                "تبقى العملية في السجل لإعادة المحاولة على المتبقي."
             )
-        QMessageBox.information(self, "نتيجة الإرجاع", message)
+        title = "أُوقف الإرجاع" if result.get("cancelled") else "نتيجة الإرجاع"
+        clean = not problems and not result["failed_ops"]
+        self.log_message(f"{title} — {done}", "SUCCESS" if clean else "WARNING")
+        self._show_result(title, message, problems)
         QApplication.beep()
-        self.log_message(f"اكتمل الإرجاع — {result['restored_count']} ملف", "SUCCESS")
         self._set_busy(False)
         if self.folder_input.text():
             self.status_bar.showMessage(
@@ -423,7 +472,7 @@ class OperationsMixin:
             self.status_bar.showMessage(f"تم حفظ التقرير: {file_path}", 6000)
             self.log_message(f"تم تصدير التقرير: {file_path}", "SUCCESS")
         except OSError as e:
-            QMessageBox.critical(self, "خطأ", f"فشل حفظ التقرير:\n{e}")
+            self._show_error("خطأ", f"فشل حفظ التقرير:\n{e}")
 
     # ── بيانات التطبيق (الخصوصية) ────────────────────────────────────────
     def clear_hash_cache(self):
@@ -441,7 +490,7 @@ class OperationsMixin:
                 count = cache.count()
                 cache.clear()
         except (OSError, sqlite3.Error) as e:
-            QMessageBox.critical(self, "خطأ", f"تعذّر مسح الكاش:\n{e}")
+            self._show_error("خطأ", f"تعذّر مسح الكاش:\n{e}")
             return
         self.log_message(f"تم مسح كاش البصمات ({count} مدخل)", "SUCCESS")
         self.status_bar.showMessage("تم مسح كاش البصمات", 5000)
@@ -449,7 +498,7 @@ class OperationsMixin:
     def clear_history(self):
         restorable = len(self.history_store.restorable())
         warning = (
-            f"\n\n⚠ في السجل {restorable} عملية ما زالت قابلة للإرجاع — بعد المسح "
+            f"\n\n⚠ في السجل {textfmt.count_operations(restorable)} ما زال إرجاعها ممكناً — بعد المسح "
             "لن يمكن إرجاع ملفاتها من التطبيق (تبقى في مجلد duplicates_sorted)."
             if restorable else ""
         )
@@ -464,7 +513,7 @@ class OperationsMixin:
         try:
             self.history_store.clear()
         except OSError as e:
-            QMessageBox.critical(self, "خطأ", f"تعذّر مسح السجل:\n{e}")
+            self._show_error("خطأ", f"تعذّر مسح السجل:\n{e}")
             return
         self.log_message("تم مسح سجل العمليات", "SUCCESS")
         self.status_bar.showMessage("تم مسح سجل العمليات", 5000)

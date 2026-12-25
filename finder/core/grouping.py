@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 
 from .cancel import CancelToken
 from .fileinfo import FileInfo
@@ -50,3 +51,36 @@ def group_by_size(
             anchor = f.size
     flush(current)
     return groups
+
+
+def drop_hardlinks(groups: list[list[FileInfo]]) -> list[list[FileInfo]]:
+    """إبقاء اسم واحد لكل ملف فعلي في المجموعة.
+
+    الروابط الصلبة أسماء متعددة لنفس البيانات على القرص: ليست نسخاً، وحذف
+    أحدها لا يحرر مساحة. تُستخدم os.stat لا نتيجة scandir لأن الأخيرة على
+    Windows ترجع st_ino و st_dev أصفاراً.
+    """
+    result: list[list[FileInfo]] = []
+    for group in groups:
+        seen: set[tuple[int, int]] = set()
+        unique: list[FileInfo] = []
+        for f in group:
+            try:
+                st = os.stat(f.path)
+            except OSError:
+                unique.append(f)       # يُبلَّغ عنه لاحقاً عند التجزئة أو النقل
+                continue
+            identity = (st.st_dev, st.st_ino)
+            if st.st_ino and identity in seen:
+                continue
+            seen.add(identity)
+            unique.append(f)
+        if len(unique) > 1:
+            result.append(unique)
+    return result
+
+
+def reclaimable(group: list[FileInfo]) -> int:
+    """المساحة التي تتحرر بإبقاء أكبر ملف في المجموعة وحده."""
+    sizes = [f.size for f in group]
+    return sum(sizes) - max(sizes, default=0)

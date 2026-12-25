@@ -7,9 +7,11 @@
     # المخرجات: dist/FileSizeDuplicateFinder
 
 ملاحظات:
-- يضمّن مجلد assets/ بكامله ليكون الأيقونة متاحة وقت التشغيل.
+- يضمّن مجلد finder/assets/ بكامله لتكون الأيقونة متاحة وقت التشغيل.
 - على ويندوز يستخدم icon.ico، على macOS يحتاج icon.icns (يُولّد لاحقاً).
 - console=False ليكون GUI نقياً (لا نافذة CMD على Windows).
+- إضافة صيغة WebP من Qt تُستبعد: عجلة ويندوز (Qt 5.15.2) تضم libwebp
+  المصابة بالثغرة CVE-2023-4863، والتطبيق لا يحتاجها.
 - upx=False: ضغط UPX معروف بكسر بعض Qt DLLs على Windows.
 """
 
@@ -17,14 +19,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(SPECPATH).resolve()
-ICON_ICO = str(ROOT / "assets" / "icon.ico")
+ICON_ICO = str(ROOT / "finder" / "assets" / "icon.ico")
 
 a = Analysis(
     ['file_size_duplicate_finder.py'],
     pathex=[str(ROOT)],
     binaries=[],
     datas=[
-        (str(ROOT / "assets"), "assets"),
+        (str(ROOT / "finder" / "assets"), "finder/assets"),
     ],
     # QtSvg يُستورد داخل try/except لرسم الأيقونات — نصرّح به كي لا يُستبعد
     hiddenimports=['send2trash', 'PyQt5.QtSvg'],
@@ -34,6 +36,8 @@ a = Analysis(
     excludes=['tkinter', 'matplotlib', 'numpy', 'pandas'],
     noarchive=False,
 )
+
+a.binaries = [entry for entry in a.binaries if "qwebp" not in entry[0].lower()]
 
 pyz = PYZ(a.pure, a.zipped_data)
 
