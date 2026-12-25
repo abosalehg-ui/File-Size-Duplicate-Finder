@@ -152,6 +152,13 @@ class ResultsViewMixin:
             button.setDefaultAction(action)
             button.setToolButtonStyle(Qt.ToolButtonIconOnly)
             filter_row.addWidget(button)
+
+        # هنا لا في صف التحديد: حقل الفلتر يتقلص، وصف الأزرار لا يتقلص فيفرض
+        # أدنى عرض للنافذة (خطوط ويندوز الأعرض كانت تتجاوز به 1024)
+        export_btn = apply_variant(QPushButton("تصدير"), "ghost")
+        self._bind(export_btn, self.act_export)
+        self._reg_icon(export_btn, "download", "muted", theme.ICON_SM)
+        filter_row.addWidget(export_btn)
         card.body.addLayout(filter_row)
 
         # يظهر فقط إن بقي من المجلد ما لم يُفحص: «لا تكرار» غير «لم أستطع القراءة»
@@ -227,10 +234,6 @@ class ResultsViewMixin:
             row.addWidget(button)
             self.select_row_buttons.append(button)
         row.addStretch(1)
-        export_btn = apply_variant(QPushButton("تصدير"), "ghost")
-        self._bind(export_btn, self.act_export)
-        self._reg_icon(export_btn, "download", "muted", theme.ICON_SM)
-        row.addWidget(export_btn)
         return row
 
     def _build_preview_card(self) -> QWidget:

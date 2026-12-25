@@ -15,7 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         # ويندوز منصة أساسية للتطبيق، وفيها تختلف المسارات والترميز والأقفال
-        os: [ubuntu-latest, windows-latest]
+        # 24.04 لا latest: بايثون 3.9 غير متوفر على 26.04
+        os: [ubuntu-24.04, windows-latest]
         python-version: ["3.9", "3.12"]
     env:
       # الواجهة تعمل بلا شاشة في الـ CI
