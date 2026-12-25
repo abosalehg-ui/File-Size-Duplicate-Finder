@@ -42,9 +42,10 @@ jobs:
         if: runner.os == 'Linux'
         # 124 = بقي مفتوحاً حتى المهلة؛ أي رمز آخر يعني أنه لم يعمل
         run: |
-          rc=0
-          xvfb-run -a timeout 15 dist/FileSizeDuplicateFinder || rc=$?
-          test "$rc" = 124
+          # رمز التطبيق من ملف: xvfb-run قد يخرج بـ 5 إن تعثّر حذف مجلده المؤقت
+          xvfb-run -a sh -c \
+            'timeout 15 dist/FileSizeDuplicateFinder; echo $? > "$RUNNER_TEMP/rc"' || true
+          test "$(cat "$RUNNER_TEMP/rc")" = 124
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
