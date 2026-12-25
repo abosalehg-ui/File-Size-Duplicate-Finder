@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import html
 
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import QSize, Qt, pyqtSignal
+from PyQt5.QtGui import QPainter
 from PyQt5.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
@@ -32,6 +33,41 @@ def apply_variant(button: QPushButton, variant: str = "", size: str = "") -> QPu
     if size:
         button.setProperty("size", size)
     return button
+
+
+class ElidedLabel(QLabel):
+    """نص من سطر واحد يُختصر بـ «…» عند الضيق بدل أن يفرض عرضاً على النافذة.
+
+    ``text()`` يبقى كاملاً لقارئات الشاشة، والنص الكامل في التلميح.
+    """
+
+    MIN_CHARS = 6
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(parent)
+        self.setTextFormat(Qt.PlainText)
+        self.setText(text)
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self.setToolTip(safe_tooltip(text))
+
+    def minimumSizeHint(self) -> QSize:
+        full = super().minimumSizeHint()
+        floor = self.fontMetrics().averageCharWidth() * self.MIN_CHARS
+        return QSize(min(full.width(), floor), full.height())
+
+    def paintEvent(self, event) -> None:
+        rect = self.contentsRect()
+        shown = self.fontMetrics().elidedText(self.text(), Qt.ElideRight, rect.width())
+        if shown == self.text():
+            super().paintEvent(event)
+            return
+        painter = QPainter(self)
+        self.style().drawItemText(
+            painter, rect, int(self.alignment()), self.palette(),
+            self.isEnabled(), shown, self.foregroundRole(),
+        )
 
 
 class Card(QFrame):
@@ -93,7 +129,7 @@ class StatChip(QFrame):
         text_col.setSpacing(0)
         self._value = QLabel("—")
         self._value.setObjectName("statValue")
-        self._label = QLabel(label)
+        self._label = ElidedLabel(label)
         self._label.setObjectName("statLabel")
         text_col.addWidget(self._value)
         text_col.addWidget(self._label)

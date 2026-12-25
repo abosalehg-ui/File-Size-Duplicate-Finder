@@ -10,13 +10,13 @@ pytest.importorskip("PyQt5", reason="الواجهة تحتاج PyQt5")
 
 from PyQt5.QtCore import QEvent, QSize, Qt  # noqa: E402
 from PyQt5.QtGui import QColor, QImage, QKeyEvent  # noqa: E402
-from PyQt5.QtWidgets import QCheckBox, QLabel, QPushButton  # noqa: E402
+from PyQt5.QtWidgets import QCheckBox, QLabel, QPushButton, QWidget  # noqa: E402
 
 from finder.core.fileinfo import FileInfo  # noqa: E402
 from finder.core.hashing import MODE_FULL, MODE_PARTIAL, MODE_SIZE  # noqa: E402
 from finder.gui import theme  # noqa: E402
 from finder.gui.results_model import COL_DIR, COL_NAME, COL_SIZE, ResultsModel  # noqa: E402
-from finder.gui.widgets import FieldRow, apply_variant, safe_tooltip  # noqa: E402
+from finder.gui.widgets import ElidedLabel, FieldRow, apply_variant, safe_tooltip  # noqa: E402
 
 from .gui_helpers import confirm_dry_run, run_workers, sample_groups, show  # noqa: E402
 
@@ -342,8 +342,29 @@ def test_window_fits_small_screens(app, window, tmp_path):
     window.show()
     app.processEvents()
     hint = window.minimumSizeHint()
-    assert hint.width() <= 1024, hint
+    # الخطوط تختلف بين المنصات: عند الفشل نحتاج معرفة العنصر الذي فرض العرض
+    widest = sorted(
+        ((w.minimumSizeHint().width(), type(w).__name__, w.objectName())
+         for w in window.findChildren(QWidget) if w.isVisible()),
+        reverse=True,
+    )[:12]
+    assert hint.width() <= 1024, (hint, widest)
     assert hint.height() <= 720, hint
+
+
+def test_elided_label_shrinks_but_keeps_full_text(app):
+    text = "محدد: 12345 ملفاً في 678 مجموعة"
+    label = ElidedLabel(text)
+    assert label.minimumSizeHint().width() < label.sizeHint().width() / 2
+    label.resize(label.sizeHint())
+    label.show()
+    app.processEvents()
+    full = label.grab().toImage()
+    label.resize(label.width() // 2, label.height())
+    app.processEvents()
+    clipped = label.grab().toImage()
+    assert clipped != full.copy(clipped.rect())          # رُسم مختصراً لا مقصوصاً
+    assert label.text() == text and text in label.toolTip()
 
 
 def test_field_labels_align_right(app):

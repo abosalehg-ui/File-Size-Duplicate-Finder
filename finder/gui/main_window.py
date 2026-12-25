@@ -41,7 +41,7 @@ from . import icons, theme
 from .controllers import OperationsMixin
 from .dialogs import AboutDialog, GuideDialog
 from .results_view import ResultsViewMixin
-from .widgets import Card, apply_variant
+from .widgets import Card, ElidedLabel, apply_variant
 from .workers import Worker
 
 # وصف كل وضع كشف — يظهر تحت الخيارات فلا يحتاج المستخدم لتخمين الفرق
@@ -534,7 +534,8 @@ class FileSizeDuplicateFinder(ResultsViewMixin, OperationsMixin, QMainWindow):
         self.selection_icon.setFixedSize(theme.ICON_MD, theme.ICON_MD)
         layout.addWidget(self.selection_icon)
 
-        self.selection_summary = QLabel()
+        # يُختصر عند الضيق ليبقى التحذير والزران كاملين
+        self.selection_summary = ElidedLabel()
         self.selection_summary.setObjectName("selectionSummary")
         layout.addWidget(self.selection_summary)
 
