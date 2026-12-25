@@ -26,8 +26,25 @@ jobs:
       - name: Install dependencies
         # إصدارات مقفلة: بناءان من نفس الوسم ينتجان نفس الحزمة
         run: pip install --require-hashes -r requirements-build.txt
+      - name: Install Qt X11 libraries
+        if: runner.os == 'Linux'
+        # PyInstaller يضمّن ما يجده على جهاز البناء فقط؛ بدونها ينهار التنفيذي
+        # عند الفتح («Could not load the Qt platform plugin xcb») لمن لا يملكها
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 libxcb-xinerama0 \
+            libxcb-xkb1 libxkbcommon-x11-0 libfontconfig1 libdbus-1-3 libegl1 libgl1
       - name: Build with PyInstaller
         run: pyinstaller build.spec --clean --noconfirm
+      - name: Linux executable must open a window
+        if: runner.os == 'Linux'
+        # 124 = بقي مفتوحاً حتى المهلة؛ أي رمز آخر يعني أنه لم يعمل
+        run: |
+          rc=0
+          xvfb-run -a timeout 15 dist/FileSizeDuplicateFinder || rc=$?
+          test "$rc" = 124
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
